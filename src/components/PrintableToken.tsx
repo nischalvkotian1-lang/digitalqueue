@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import { Patient, CampMeta } from '../types/queue';
-import { Printer, X, CheckCircle2, ExternalLink } from 'lucide-react';
+import { patientAlert } from '../services/patientAlert';
+import { Printer, X, CheckCircle2, ExternalLink, BellRing, Bell } from 'lucide-react';
 
 interface PrintableTokenProps {
   patient: Patient;
@@ -17,6 +18,22 @@ export const PrintableToken: React.FC<PrintableTokenProps> = ({
   autoPrint = false
 }) => {
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  const [pushStatus, setPushStatus] = useState<'idle' | 'subscribing' | 'armed'>(
+    () => (patientAlert.getPermissionStatus() === 'granted' ? 'armed' : 'idle')
+  );
+
+  useEffect(() => {
+    if (patientAlert.getPermissionStatus() === 'granted') {
+      patientAlert.syncExistingSubscriptionForToken(patient.token_number).catch(() => {});
+    }
+  }, [patient.token_number]);
+
+  const handleEnablePushForToken = async () => {
+    setPushStatus('subscribing');
+    await patientAlert.subscribeDeviceForToken(patient.token_number);
+    patientAlert.playTurnChime();
+    setPushStatus('armed');
+  };
   
   // Dynamically build live tracker URL using full current browser origin and hash route
   const trackerUrl = typeof window !== 'undefined'
@@ -107,20 +124,26 @@ export const PrintableToken: React.FC<PrintableTokenProps> = ({
           </div>
 
           <div className="border-t border-b border-dashed border-slate-300 py-2 my-1.5 text-left text-xs font-sans space-y-1">
-            <div className="flex justify-between">
-              <span className="text-slate-500">Patient:</span>
-              <span className="font-semibold text-slate-900 truncate max-w-[170px]">{patient.name}</span>
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-500 shrink-0">Patient:</span>
+              <span className="font-semibold text-slate-900 truncate max-w-[175px]">{patient.name}</span>
             </div>
-            <div className="flex justify-between">
-              <span className="text-slate-500">Age / Sex:</span>
+            {patient.email && (
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500 shrink-0">Email:</span>
+                <span className="font-mono text-[11px] font-medium text-slate-800 truncate max-w-[185px]">{patient.email}</span>
+              </div>
+            )}
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-500 shrink-0">Age / Sex:</span>
               <span className="font-semibold text-slate-900">{patient.age} Y · {patient.gender === 'M' ? 'Male' : patient.gender === 'F' ? 'Female' : 'Other'}</span>
             </div>
-            <div className="flex justify-between">
-              <span className="text-slate-500">Specialty:</span>
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-500 shrink-0">Specialty:</span>
               <span className="font-semibold text-slate-900">{patient.department}</span>
             </div>
-            <div className="flex justify-between">
-              <span className="text-slate-500">Current Station:</span>
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-500 shrink-0">Current Station:</span>
               <span className="font-bold text-emerald-700">
                 {patient.current_station === 'TRIAGE' ? 'Triage Desk (Vitals)' : patient.current_station}
               </span>
@@ -155,6 +178,37 @@ export const PrintableToken: React.FC<PrintableTokenProps> = ({
             <p>2. Scan the QR code or use the mobile status link to track your turn.</p>
             <p>3. Keep this slip with you at every station.</p>
           </div>
+        </div>
+
+        {/* On-screen push notification opt-in bar - Excluded from print */}
+        <div className="no-print px-5 py-3 bg-emerald-50 border-t border-emerald-200/70 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <BellRing className="w-4 h-4 text-emerald-700 shrink-0" />
+            <span className="text-[11px] font-semibold text-emerald-950 truncate">
+              {pushStatus === 'armed'
+                ? `Push alerts armed for ${patient.token_number}`
+                : 'Get a push alert when the nurse calls you'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={handleEnablePushForToken}
+            disabled={pushStatus === 'subscribing'}
+            className={`px-2.5 py-1.5 text-[11px] font-bold rounded-lg flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
+              pushStatus === 'armed'
+                ? 'bg-emerald-700 text-white hover:bg-emerald-800'
+                : 'bg-slate-900 text-white hover:bg-slate-800'
+            }`}
+          >
+            <Bell className="w-3 h-3" />
+            <span>
+              {pushStatus === 'subscribing'
+                ? 'Enabling...'
+                : pushStatus === 'armed'
+                ? 'Armed'
+                : 'Enable Push'}
+            </span>
+          </button>
         </div>
 
         {/* On-screen modal footer actions - Excluded from print */}

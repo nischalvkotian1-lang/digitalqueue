@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../services/api';
+import { sendStaffRegistrationEmail } from '../services/emailService';
 import { AuthSession, StaffRole, Department } from '../types/queue';
 import { Lock, Eye, EyeOff, AlertCircle, ShieldCheck, X, MailCheck, UserPlus } from 'lucide-react';
 
@@ -117,6 +118,15 @@ export const StaffAuthModal: React.FC<StaffAuthModalProps> = ({
       const msg = result.message || 'Verification email dispatched to Admin (nischalvkotian1@gmail.com)';
       setSuccessNotice(msg);
       onRegistrationPending(msg);
+
+      // Dispatch real email notification to Admin via Google Apps Script webhook
+      void sendStaffRegistrationEmail({
+        name: result.user.name,
+        role: result.user.role,
+        specialty: result.user.specialty,
+        email: result.user.email
+      });
+
       setName('');
       setEmail('');
       setPhone('');

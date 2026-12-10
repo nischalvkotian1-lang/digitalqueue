@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../services/api';
+import { GAS_WEBHOOK_URL, sendEmailNotification } from '../services/emailService';
 import { CampAnalytics, StaffUser } from '../types/queue';
 import {
   Check,
@@ -11,7 +12,8 @@ import {
   BarChart3,
   UserCheck,
   Mail,
-  Shield
+  Shield,
+  Send
 } from 'lucide-react';
 
 interface AdminDashboardProps {
@@ -119,6 +121,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ currentUser }) =
     } catch (err: any) {
       flashMsg(err.message || 'Export failed');
     }
+  };
+
+  const handleTestWebhook = async () => {
+    await sendEmailNotification(
+      currentUser.email,
+      'AegisField DQMS Webhook Test Notification',
+      `<div style="font-family: Arial, sans-serif; color: #0f172a;"><h3>Email Webhook Connected</h3><p>This is a live test notification sent from the AegisField DQMS Admin Dashboard.</p></div>`
+    );
   };
 
   return (
@@ -346,6 +356,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ currentUser }) =
               </div>
             )}
           </div>
+        </div>
+
+        {/* Live Google Apps Script Email Webhook Endpoint */}
+        <div className="mt-5 pt-4 border-t border-slate-100 flex flex-col md:flex-row md:items-center md:justify-between gap-3 bg-slate-50 rounded-xl px-4 py-3 border border-slate-200/70">
+          <div className="min-w-0">
+            <p className="text-[11px] font-bold text-slate-700">
+              Active Email Webhook (Google Apps Script)
+            </p>
+            <p className="text-[11px] font-mono text-slate-500 truncate mt-0.5" title={GAS_WEBHOOK_URL}>
+              {GAS_WEBHOOK_URL}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleTestWebhook}
+            className="px-3 py-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg flex items-center gap-1.5 shrink-0 cursor-pointer"
+          >
+            <Send className="w-3.5 h-3.5 text-emerald-600" />
+            <span>Send Test Email</span>
+          </button>
         </div>
       </div>
 

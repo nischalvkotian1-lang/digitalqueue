@@ -7,7 +7,10 @@ import os from 'os';
 import crypto from 'crypto';
 import Database from 'better-sqlite3';
 import { WebSocketServer, WebSocket } from 'ws';
+import * as webpushModule from 'web-push';
 import { fileURLToPath } from 'url';
+
+const webpush = (webpushModule as any).default ?? webpushModule;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -98,6 +101,7 @@ db.exec(`
     name TEXT NOT NULL,
     age INTEGER NOT NULL,
     gender TEXT NOT NULL,
+    email TEXT,
     phone TEXT,
     department TEXT NOT NULL,
     priority TEXT NOT NULL,
@@ -156,6 +160,25 @@ db.exec(`
     details TEXT,
     timestamp INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS push_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    public_key TEXT NOT NULL,
+    private_key TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    patient_id INTEGER NOT NULL,
+    token_number TEXT NOT NULL,
+    endpoint TEXT UNIQUE NOT NULL,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY(patient_id) REFERENCES patients(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_push_subs_patient ON push_subscriptions(patient_id);
 `);
 
 // Safe migrations for existing SQLite databases created before notification columns
@@ -172,6 +195,9 @@ if (!patientColSet.has('notified_by')) {
 }
 if (!patientColSet.has('doctor_id')) {
   db.exec(`ALTER TABLE patients ADD COLUMN doctor_id INTEGER`);
+}
+if (!patientColSet.has('email')) {
+  db.exec(`ALTER TABLE patients ADD COLUMN email TEXT`);
 }
 
 // Seed default camp meta if missing
@@ -248,6 +274,100 @@ function seedStaffUsers() {
 }
 
 seedStaffUsers();
+
+// ======================== WEB PUSH (VAPID) SETUP ========================
+
+function initVapidKeys(): { publicKey: string; privateKey: string } {
+  const envPub = process.env.VAPID_PUBLIC_KEY?.trim();
+  const envPriv = process.env.VAPID_PRIVATE_KEY?.trim();
+  if (envPub && envPriv) {
+    return { publicKey: envPub, privateKey: envPriv };
+  }
+  const existing = db.prepare('SELECT public_key, private_key FROM push_config WHERE id = 1').get() as
+    | { public_key: string; private_key: string }
+    | undefined;
+  if (existing) {
+    return { publicKey: existing.public_key, privateKey: existing.private_key };
+  }
+  const generated = webpush.generateVAPIDKeys();
+  db.prepare('INSERT INTO push_config (id, public_key, private_key) VALUES (1, ?, ?)').run(
+    generated.publicKey,
+    generated.privateKey
+  );
+  return generated;
+}
+
+const vapidKeys = initVapidKeys();
+webpush.setVapidDetails(`mailto:${ADMIN_EMAIL}`, vapidKeys.publicKey, vapidKeys.privateKey);
+
+function isValidPushEndpoint(endpoint: string): boolean {
+  try {
+    const parsed = new URL(endpoint);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '::1' ||
+      host.startsWith('127.') ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      host.startsWith('169.254.') ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function sendTargetedPushToPatient(
+  patientId: number,
+  tokenNumber: string,
+  payload: { title: string; body: string; url?: string }
+): Promise<{ attempted: number; delivered: number }> {
+  const subs = db
+    .prepare('SELECT id, endpoint, p256dh, auth FROM push_subscriptions WHERE patient_id = ?')
+    .all(patientId) as Array<{ id: number; endpoint: string; p256dh: string; auth: string }>;
+
+  if (subs.length === 0) {
+    return { attempted: 0, delivered: 0 };
+  }
+
+  let delivered = 0;
+  const serialized = JSON.stringify({
+    title: payload.title,
+    body: payload.body,
+    token: tokenNumber,
+    url: payload.url || `/#tracker?token=${encodeURIComponent(tokenNumber)}`
+  });
+
+  await Promise.all(
+    subs.map(async (sub) => {
+      try {
+        await webpush.sendNotification(
+          {
+            endpoint: sub.endpoint,
+            keys: { p256dh: sub.p256dh, auth: sub.auth }
+          },
+          serialized,
+          { TTL: 300, urgency: 'high' }
+        );
+        delivered += 1;
+      } catch (err: any) {
+        const statusCode = err?.statusCode;
+        if (statusCode === 404 || statusCode === 410) {
+          db.prepare('DELETE FROM push_subscriptions WHERE id = ?').run(sub.id);
+        } else {
+          console.warn(`[WebPush] Push delivery skipped for ${tokenNumber}:`, err?.message || err);
+        }
+      }
+    })
+  );
+
+  return { attempted: subs.length, delivered };
+}
 
 // ======================== IN-MEMORY SESSION STORE ========================
 
@@ -645,13 +765,17 @@ app.post('/api/admin/staff/:id/reject', requireRole('ADMIN'), (req, res) => {
 app.get('/api/nurse/overview', requireRole('NURSE', 'ADMIN'), (_req, res) => {
   const allRows = db.prepare(`
     SELECT p.*,
-      v.bp_systolic, v.bp_diastolic, v.pulse, v.temperature, v.spo2, v.blood_sugar, v.weight, v.notes as vitals_notes
+      v.bp_systolic, v.bp_diastolic, v.pulse, v.temperature, v.spo2, v.blood_sugar, v.weight, v.notes as vitals_notes,
+      (SELECT COUNT(*) FROM push_subscriptions ps WHERE ps.patient_id = p.id) as push_sub_count
     FROM patients p
     LEFT JOIN vitals v ON v.patient_id = p.id
     ORDER BY p.notified DESC, ${PRIORITY_ORDER_SQL} ASC, p.queued_at ASC
   `).all() as any[];
 
-  const formatted = allRows.map(formatPatientRow);
+  const formatted = allRows.map((r) => ({
+    ...formatPatientRow(r),
+    push_subscribed: Boolean(r.push_sub_count && r.push_sub_count > 0)
+  }));
   const inPatients = formatted.filter(p => p.status === 'WAITING' || p.status === 'CALLED' || p.status === 'IN_SERVICE');
   const outPatients = formatted
     .filter(p => p.status === 'COMPLETED' || p.status === 'CANCELLED' || p.status === 'NO_SHOW')
@@ -675,8 +799,8 @@ app.get('/api/nurse/overview', requireRole('NURSE', 'ADMIN'), (_req, res) => {
   });
 });
 
-// Nurse clicks "Approve & Notify Next"
-app.post('/api/nurse/notify-next', requireRole('NURSE', 'ADMIN'), (req: AuthenticatedRequest, res) => {
+// Nurse clicks "Approve & Notify Next" (or notifies a specific patient)
+app.post('/api/nurse/notify-next', requireRole('NURSE', 'ADMIN'), async (req: AuthenticatedRequest, res) => {
   const { patient_id } = req.body || {};
   let patient: any = null;
 
@@ -720,15 +844,26 @@ app.post('/api/nurse/notify-next', requireRole('NURSE', 'ADMIN'), (req: Authenti
   );
 
   const updated = formatPatientRow(db.prepare('SELECT * FROM patients WHERE id = ?').get(patient.id));
+  const alertMessage = `${nurseName} approved your turn (${updated.token_number}). Please proceed to ${updated.department} consultation.`;
 
+  // 1. Send targeted Web Push notification strictly to THIS particular patient's subscribed device(s)
+  const push_delivery = await sendTargetedPushToPatient(updated.id, updated.token_number, {
+    title: `It's Your Turn! · Token ${updated.token_number}`,
+    body: alertMessage,
+    url: `/#tracker?token=${encodeURIComponent(updated.token_number)}`
+  });
+
+  // 2. Broadcast targeted WebSocket turn event for instant live-tab push + chime + banner
   broadcast('TURN_NOTIFIED', {
     patient: updated,
+    patient_id: updated.id,
+    token_number: updated.token_number,
     notified_by: nurseName,
-    message: 'Nurse approved your turn. Please proceed to the consultation room.'
+    message: alertMessage
   });
   broadcast('QUEUE_UPDATED', { patient: updated });
 
-  res.json({ success: true, patient: updated });
+  res.json({ success: true, patient: updated, push_delivery });
 });
 
 // Nurse records/updates vitals for a patient
@@ -837,7 +972,7 @@ app.post('/api/doctor/availability', requireRole('DOCTOR', 'ADMIN'), (req: Authe
   res.json({ success: true, availability });
 });
 
-app.post('/api/doctor/call-next', requireRole('DOCTOR', 'ADMIN'), (req: AuthenticatedRequest, res) => {
+app.post('/api/doctor/call-next', requireRole('DOCTOR', 'ADMIN'), async (req: AuthenticatedRequest, res) => {
   const doctor = req.staffUser;
   const { specific_patient_id, specialty } = req.body || {};
   const roomLabel = doctor.room_label || 'Room 1';
@@ -904,6 +1039,12 @@ app.post('/api/doctor/call-next', requireRole('DOCTOR', 'ADMIN'), (req: Authenti
     LEFT JOIN vitals v ON v.patient_id = p.id
     WHERE p.id = ?
   `).get(patient.id));
+
+  await sendTargetedPushToPatient(updated.id, updated.token_number, {
+    title: `Doctor Ready · Token ${updated.token_number}`,
+    body: `${doctor.name} (${doctor.specialty}) is calling you into ${roomLabel}. Please enter now.`,
+    url: `/#tracker?token=${encodeURIComponent(updated.token_number)}`
+  });
 
   broadcast('PATIENT_CALLED', { patient: updated, counter_label: roomLabel, doctor_name: doctor.name });
   broadcast('QUEUE_UPDATED', { patient: updated });
@@ -996,13 +1137,61 @@ app.post('/api/doctor/disposition', requireRole('DOCTOR', 'ADMIN'), (req: Authen
   res.json({ success: true, patient: updated });
 });
 
-// ======================== PUBLIC PATIENT ROUTES ========================
+// ======================== PUBLIC PATIENT & PUSH ROUTES ========================
+
+app.get('/api/push/vapid-public-key', (_req, res) => {
+  res.json({ publicKey: vapidKeys.publicKey });
+});
+
+app.post('/api/push/subscribe', (req, res) => {
+  const { token_number, subscription } = req.body || {};
+  const cleanToken = String(token_number || '').trim();
+  const endpoint = String(subscription?.endpoint || '').trim();
+  const p256dh = String(subscription?.keys?.p256dh || '').trim();
+  const auth = String(subscription?.keys?.auth || '').trim();
+
+  if (!cleanToken || !endpoint || !p256dh || !auth) {
+    return res.status(400).json({ error: 'Valid token_number and push subscription keys are required.' });
+  }
+
+  if (!isValidPushEndpoint(endpoint)) {
+    return res.status(400).json({ error: 'Invalid push subscription endpoint.' });
+  }
+
+  const patient = db
+    .prepare('SELECT id, token_number FROM patients WHERE upper(token_number) = upper(?) ORDER BY id DESC LIMIT 1')
+    .get(cleanToken) as { id: number; token_number: string } | undefined;
+
+  if (!patient) {
+    return res.status(404).json({ error: 'Patient token not found.' });
+  }
+
+  const now = Date.now();
+  db.prepare(`
+    INSERT INTO push_subscriptions (patient_id, token_number, endpoint, p256dh, auth, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(endpoint) DO UPDATE SET
+      patient_id = excluded.patient_id,
+      token_number = excluded.token_number,
+      p256dh = excluded.p256dh,
+      auth = excluded.auth,
+      created_at = excluded.created_at
+  `).run(patient.id, patient.token_number, endpoint, p256dh, auth, now);
+
+  broadcast('QUEUE_UPDATED');
+  res.status(201).json({ success: true, token_number: patient.token_number });
+});
 
 app.post('/api/patients/register', (req, res) => {
-  const { name, age, gender, phone, department, priority, chief_complaint } = req.body || {};
+  const { name, age, gender, email, department, priority, chief_complaint } = req.body || {};
 
-  if (!name || !age || !department) {
-    return res.status(400).json({ error: 'Name, age, and specialty are required' });
+  if (!name || !age || !email || !department) {
+    return res.status(400).json({ error: 'Name, age, email address, and specialty are required' });
+  }
+
+  const cleanEmail = String(email).trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return res.status(400).json({ error: 'Please provide a valid email address' });
   }
 
   const parsedAge = parseInt(String(age), 10);
@@ -1029,7 +1218,7 @@ app.post('/api/patients/register', (req, res) => {
 
   const result = db.prepare(`
     INSERT INTO patients (
-      token_number, name, age, gender, phone, department, priority, chief_complaint,
+      token_number, name, age, gender, email, department, priority, chief_complaint,
       current_station, current_counter, status, notified, created_at, queued_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'TRIAGE', NULL, 'WAITING', 0, ?, ?)
   `).run(
@@ -1037,7 +1226,7 @@ app.post('/api/patients/register', (req, res) => {
     String(name).trim(),
     parsedAge,
     ['M', 'F', 'O'].includes(gender) ? gender : 'O',
-    phone ? String(phone).trim() : null,
+    cleanEmail,
     String(department),
     ['NORMAL', 'URGENT', 'ELDERLY', 'PREGNANT', 'PEDIATRIC'].includes(priority) ? priority : 'NORMAL',
     chief_complaint ? String(chief_complaint).trim() : null,
@@ -1046,7 +1235,7 @@ app.post('/api/patients/register', (req, res) => {
   );
 
   const patientId = Number(result.lastInsertRowid);
-  logAudit(patientId, token_number, 'REGISTERED', 'REGISTRATION', 'Self / Desk', `Registered for ${department}`);
+  logAudit(patientId, token_number, 'REGISTERED', 'REGISTRATION', 'Self / Desk', `Registered for ${department} (${cleanEmail})`);
 
   const patient = formatPatientRow(db.prepare('SELECT * FROM patients WHERE id = ?').get(patientId));
 
@@ -1054,12 +1243,12 @@ app.post('/api/patients/register', (req, res) => {
   res.status(201).json(patient);
 });
 
-// Returning Patient Login / Lookup by Token Number or Phone Number
+// Returning Patient Login / Lookup by Token Number or Email Address
 app.post('/api/patients/lookup', (req, res) => {
   const { identifier } = req.body || {};
   const q = String(identifier || '').trim();
   if (!q) {
-    return res.status(400).json({ error: 'Enter your Token Number (e.g. GEN-101) or Phone Number.' });
+    return res.status(400).json({ error: 'Enter your Token Number (e.g. GEN-101) or Email Address.' });
   }
 
   const exactToken = db.prepare(`
@@ -1070,15 +1259,15 @@ app.post('/api/patients/lookup', (req, res) => {
     return res.json({ patient: formatPatientRow(exactToken) });
   }
 
-  const byPhone = db.prepare(`
-    SELECT * FROM patients WHERE phone = ? ORDER BY created_at DESC LIMIT 1
+  const byEmail = db.prepare(`
+    SELECT * FROM patients WHERE lower(email) = lower(?) ORDER BY created_at DESC LIMIT 1
   `).get(q);
 
-  if (byPhone) {
-    return res.json({ patient: formatPatientRow(byPhone) });
+  if (byEmail) {
+    return res.json({ patient: formatPatientRow(byEmail) });
   }
 
-  return res.status(404).json({ error: 'No active token found matching that Token ID or Phone Number.' });
+  return res.status(404).json({ error: 'No active token found matching that Token Number or Email Address.' });
 });
 
 // Get Queue (public read for tracker position calculation)
@@ -1146,7 +1335,7 @@ app.get('/api/patients-search', (req, res) => {
     SELECT p.*, v.bp_systolic, v.bp_diastolic, v.pulse, v.temperature
     FROM patients p
     LEFT JOIN vitals v ON v.patient_id = p.id
-    WHERE upper(p.token_number) LIKE upper(?) OR lower(p.name) LIKE lower(?) OR p.phone LIKE ?
+    WHERE upper(p.token_number) LIKE upper(?) OR lower(p.name) LIKE lower(?) OR lower(p.email) LIKE lower(?)
     ORDER BY p.id DESC
     LIMIT 20
   `).all(`%${q}%`, `%${q}%`, `%${q}%`);
@@ -1239,15 +1428,15 @@ app.post('/api/camp/seed', requireRole('ADMIN'), (_req, res) => {
   const seedTx = db.transaction(() => {
     const now = Date.now();
     const samplePatients = [
-      { name: 'Kavita Sharma', age: 68, gender: 'F', phone: '9876543210', dept: 'General Medicine', priority: 'ELDERLY', comp: 'Chronic joint pain, hypertension review', station: 'CONSULTATION', status: 'WAITING', counter: null, notified: 1, offset: -45 },
-      { name: 'Aarav Patel', age: 4, gender: 'M', phone: '9845123456', dept: 'Pediatrics', priority: 'PEDIATRIC', comp: 'High fever for 2 days, persistent cough', station: 'CONSULTATION', status: 'WAITING', counter: null, notified: 0, offset: -35 },
-      { name: 'Ananya Deshmukh', age: 26, gender: 'F', phone: '9822334455', dept: 'Gynecology', priority: 'PREGNANT', comp: '2nd trimester routine antenatal checkup', station: 'TRIAGE', status: 'WAITING', counter: null, notified: 0, offset: -25 },
-      { name: 'Rameshwar Lal', age: 72, gender: 'M', phone: '9811223344', dept: 'Ophthalmology', priority: 'ELDERLY', comp: 'Cataract assessment, blurred vision', station: 'CONSULTATION', status: 'WAITING', counter: null, notified: 0, offset: -20 },
-      { name: 'Vikramaditya Rao', age: 45, gender: 'M', phone: '9988776655', dept: 'General Medicine', priority: 'URGENT', comp: 'Severe chest tightness, sweating, dizziness', station: 'TRIAGE', status: 'WAITING', counter: null, notified: 0, offset: -10 },
-      { name: 'Sunita Mehra', age: 34, gender: 'F', phone: '9765432109', dept: 'Dental', priority: 'NORMAL', comp: 'Severe molar toothache with swelling', station: 'TRIAGE', status: 'WAITING', counter: null, notified: 0, offset: -18 },
-      { name: 'Mohammed Farooq', age: 52, gender: 'M', phone: '9654321098', dept: 'General Medicine', priority: 'NORMAL', comp: 'Routine diabetes blood sugar monitoring', station: 'LAB', status: 'WAITING', counter: null, notified: 0, offset: -50 },
-      { name: 'Pooja Bhatt', age: 29, gender: 'F', phone: '9543210987', dept: 'General Medicine', priority: 'NORMAL', comp: 'Prescription refill for thyroid medication', station: 'PHARMACY', status: 'WAITING', counter: null, notified: 0, offset: -60 },
-      { name: 'Harish Chandra', age: 58, gender: 'M', phone: '9432109876', dept: 'General Medicine', priority: 'NORMAL', comp: 'General wellness check', station: 'DISCHARGED', status: 'COMPLETED', counter: null, notified: 1, offset: -90 }
+      { name: 'Kavita Sharma', age: 68, gender: 'F', email: 'kavita.sharma@example.com', dept: 'General Medicine', priority: 'ELDERLY', comp: 'Chronic joint pain, hypertension review', station: 'CONSULTATION', status: 'WAITING', counter: null, notified: 1, offset: -45 },
+      { name: 'Aarav Patel', age: 4, gender: 'M', email: 'aarav.parent@example.com', dept: 'Pediatrics', priority: 'PEDIATRIC', comp: 'High fever for 2 days, persistent cough', station: 'CONSULTATION', status: 'WAITING', counter: null, notified: 0, offset: -35 },
+      { name: 'Ananya Deshmukh', age: 26, gender: 'F', email: 'ananya.deshmukh@example.com', dept: 'Gynecology', priority: 'PREGNANT', comp: '2nd trimester routine antenatal checkup', station: 'TRIAGE', status: 'WAITING', counter: null, notified: 0, offset: -25 },
+      { name: 'Rameshwar Lal', age: 72, gender: 'M', email: 'rameshwar.lal@example.com', dept: 'Ophthalmology', priority: 'ELDERLY', comp: 'Cataract assessment, blurred vision', station: 'CONSULTATION', status: 'WAITING', counter: null, notified: 0, offset: -20 },
+      { name: 'Vikramaditya Rao', age: 45, gender: 'M', email: 'vikram.rao@example.com', dept: 'General Medicine', priority: 'URGENT', comp: 'Severe chest tightness, sweating, dizziness', station: 'TRIAGE', status: 'WAITING', counter: null, notified: 0, offset: -10 },
+      { name: 'Sunita Mehra', age: 34, gender: 'F', email: 'sunita.mehra@example.com', dept: 'Dental', priority: 'NORMAL', comp: 'Severe molar toothache with swelling', station: 'TRIAGE', status: 'WAITING', counter: null, notified: 0, offset: -18 },
+      { name: 'Mohammed Farooq', age: 52, gender: 'M', email: 'm.farooq@example.com', dept: 'General Medicine', priority: 'NORMAL', comp: 'Routine diabetes blood sugar monitoring', station: 'LAB', status: 'WAITING', counter: null, notified: 0, offset: -50 },
+      { name: 'Pooja Bhatt', age: 29, gender: 'F', email: 'pooja.bhatt@example.com', dept: 'General Medicine', priority: 'NORMAL', comp: 'Prescription refill for thyroid medication', station: 'PHARMACY', status: 'WAITING', counter: null, notified: 0, offset: -60 },
+      { name: 'Harish Chandra', age: 58, gender: 'M', email: 'harish.chandra@example.com', dept: 'General Medicine', priority: 'NORMAL', comp: 'General wellness check', station: 'DISCHARGED', status: 'COMPLETED', counter: null, notified: 1, offset: -90 }
     ];
 
     for (const sp of samplePatients) {
@@ -1267,11 +1456,11 @@ app.post('/api/camp/seed', requireRole('ADMIN'), (_req, res) => {
 
       const pRes = db.prepare(`
         INSERT INTO patients (
-          token_number, name, age, gender, phone, department, priority, chief_complaint,
+          token_number, name, age, gender, email, department, priority, chief_complaint,
           current_station, current_counter, status, notified, notified_at, created_at, queued_at, called_at, service_started_at, completed_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
-        token, sp.name, sp.age, sp.gender, sp.phone, sp.dept, sp.priority, sp.comp,
+        token, sp.name, sp.age, sp.gender, sp.email, sp.dept, sp.priority, sp.comp,
         sp.station, sp.counter, sp.status, sp.notified, sp.notified ? now - 60000 : null,
         createdTime, queuedTime, calledTime, startedTime, completedTime
       );
@@ -1310,6 +1499,7 @@ app.post('/api/camp/seed', requireRole('ADMIN'), (_req, res) => {
 
 app.post('/api/camp/reset', requireRole('ADMIN'), (_req, res) => {
   const resetTx = db.transaction(() => {
+    db.prepare('DELETE FROM push_subscriptions').run();
     db.prepare('DELETE FROM audit_log').run();
     db.prepare('DELETE FROM clinical_notes').run();
     db.prepare('DELETE FROM vitals').run();
@@ -1351,7 +1541,7 @@ app.get('/api/camp/export-csv', requireRole('ADMIN'), (_req, res) => {
     }
     return `"${str.replace(/"/g, '""')}"`;
   };
-  const header = ['Token', 'Name', 'Age', 'Gender', 'Phone', 'Specialty', 'Priority', 'Station', 'Status', 'Notified', 'Registered At'];
+  const header = ['Token', 'Name', 'Age', 'Gender', 'Email', 'Specialty', 'Priority', 'Station', 'Status', 'Notified', 'Registered At'];
   const lines = [header.join(',')];
   for (const p of patients) {
     lines.push([
@@ -1359,7 +1549,7 @@ app.get('/api/camp/export-csv', requireRole('ADMIN'), (_req, res) => {
       escapeCsv(p.name),
       escapeCsv(p.age),
       escapeCsv(p.gender),
-      escapeCsv(p.phone),
+      escapeCsv(p.email),
       escapeCsv(p.department),
       escapeCsv(p.priority),
       escapeCsv(p.current_station),

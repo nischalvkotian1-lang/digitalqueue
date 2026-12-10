@@ -8,8 +8,10 @@ import { DoctorDashboard } from './components/DoctorDashboard';
 import { StaffAuthModal } from './components/StaffAuthModal';
 import { LanConnectModal } from './components/LanConnectModal';
 import { api } from './services/api';
+import { subscribeEmailToasts, EmailToastEvent } from './services/emailService';
+import { patientAlert } from './services/patientAlert';
 import { AuthSession, CampMeta, StaffRole, StaffUser } from './types/queue';
-import { MailCheck, X } from 'lucide-react';
+import { MailCheck, WifiOff, BellRing, X } from 'lucide-react';
 
 export default function App() {
   const [activeView, setActiveView] = useState<AppView>('landing');
@@ -29,6 +31,37 @@ export default function App() {
 
   // Visual toast banner for staff verification email dispatch
   const [globalNotice, setGlobalNotice] = useState<string>('');
+
+  // Targeted active patient token on this device (for global turn push alerts outside tracker view)
+  const [activePatientToken, setActivePatientToken] = useState<string>('');
+  const activePatientTokenRef = useRef<string>('');
+  const activeViewRef = useRef<AppView>('landing');
+  const [globalTurnAlert, setGlobalTurnAlert] = useState<{ token: string; message: string } | null>(null);
+
+  const registerActivePatientToken = (tokenNumber: string) => {
+    setActivePatientToken(tokenNumber);
+    activePatientTokenRef.current = tokenNumber;
+  };
+
+  useEffect(() => {
+    activeViewRef.current = activeView;
+    if (activeView === 'tracker') {
+      setGlobalTurnAlert(null);
+    }
+  }, [activeView]);
+
+  // Subtle floating toast stack for automated email webhook dispatches
+  const [emailToasts, setEmailToasts] = useState<EmailToastEvent[]>([]);
+
+  useEffect(() => {
+    const unsub = subscribeEmailToasts((event) => {
+      setEmailToasts(prev => [...prev.slice(-2), event]);
+      setTimeout(() => {
+        setEmailToasts(prev => prev.filter(t => t.id !== event.id));
+      }, 4500);
+    });
+    return () => unsub();
+  }, []);
 
   // Ensure any legacy storage keys are cleared on mount (strict session ephemerality)
   useEffect(() => {
@@ -197,6 +230,27 @@ export default function App() {
       if (msg.type === 'META_UPDATED') {
         api.getMeta().then(setMeta).catch(() => {});
       }
+
+      // Deliver targeted turn notification to THIS particular patient even if they haven't navigated to #tracker yet
+      const myToken = activePatientTokenRef.current;
+      if (myToken && activeViewRef.current !== 'tracker' && !currentStaffRef.current) {
+        if (msg.type === 'TURN_NOTIFIED' && msg.data?.patient) {
+          const tok = String(msg.data.patient.token_number || '');
+          if (tok.toUpperCase() === myToken.toUpperCase()) {
+            const message =
+              msg.data.message || 'Nurse approved your turn. Please proceed to the consultation room.';
+            setGlobalTurnAlert({ token: tok, message });
+            void patientAlert.fireTurnNotification(tok, message);
+          }
+        } else if (msg.type === 'PATIENT_CALLED' && msg.data?.patient) {
+          const tok = String(msg.data.patient.token_number || '');
+          if (tok.toUpperCase() === myToken.toUpperCase()) {
+            const message = `Doctor is ready in ${msg.data.counter_label || 'the consultation room'}. Please enter now.`;
+            setGlobalTurnAlert({ token: tok, message });
+            void patientAlert.fireTurnNotification(tok, message);
+          }
+        }
+      }
     });
 
     const interval = setInterval(() => {
@@ -240,11 +294,58 @@ export default function App() {
         </div>
       )}
 
+      {/* Global Targeted Turn Alert Banner (when particular patient is on landing page) */}
+      {globalTurnAlert && (
+        <div role="alert" className="no-print bg-emerald-600 text-white border-b-2 border-emerald-300 px-4 sm:px-6 py-3.5 animate-pulse">
+          <div className="max-w-7xl mx-auto flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <BellRing className="w-5 h-5 shrink-0" />
+              <div>
+                <p className="text-xs font-mono uppercase tracking-wider text-emerald-100 font-bold">
+                  Token {globalTurnAlert.token} · It&apos;s Your Turn!
+                </p>
+                <p className="text-sm font-semibold">{globalTurnAlert.message}</p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  const tok = globalTurnAlert.token;
+                  setGlobalTurnAlert(null);
+                  handleOpenTrackerWithToken(tok);
+                }}
+                className="px-3.5 py-1.5 text-xs font-bold text-emerald-950 bg-white hover:bg-emerald-50 rounded-lg cursor-pointer"
+              >
+                Open Live Tracker
+              </button>
+              <button
+                type="button"
+                onClick={() => setGlobalTurnAlert(null)}
+                className="text-emerald-100 hover:text-white p-1 cursor-pointer"
+                title="Dismiss"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <main className="flex-1">
         {activeView === 'landing' && (
-          <PatientLandingPortal meta={meta} onOpenTracker={handleOpenTrackerWithToken} />
+          <PatientLandingPortal
+            meta={meta}
+            onOpenTracker={handleOpenTrackerWithToken}
+            onPatientRegistered={registerActivePatientToken}
+          />
         )}
-        {activeView === 'tracker' && <PatientTracker initialToken={trackedToken} />}
+        {activeView === 'tracker' && (
+          <PatientTracker
+            initialToken={trackedToken}
+            onActiveTokenChange={registerActivePatientToken}
+          />
+        )}
         {activeView === 'admin' && currentStaff?.role === 'ADMIN' && (
           <AdminDashboard currentUser={currentStaff} />
         )}
@@ -269,6 +370,42 @@ export default function App() {
         isOpen={isLanModalOpen}
         onClose={() => setIsLanModalOpen(false)}
       />
+
+      {/* Subtle Floating Email Dispatch Toast Stack */}
+      {emailToasts.length > 0 && (
+        <div
+          aria-live="polite"
+          className="no-print fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm w-[calc(100vw-2rem)] pointer-events-none"
+        >
+          {emailToasts.map((toast) => (
+            <div
+              key={toast.id}
+              className={`pointer-events-auto flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl shadow-lg border text-xs font-medium ${
+                toast.status === 'sent'
+                  ? 'bg-slate-900 text-white border-slate-700'
+                  : 'bg-amber-950 text-amber-50 border-amber-700'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                {toast.status === 'sent' ? (
+                  <MailCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                ) : (
+                  <WifiOff className="w-4 h-4 text-amber-400 shrink-0" />
+                )}
+                <span className="truncate">{toast.message}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEmailToasts(prev => prev.filter(t => t.id !== toast.id))}
+                className="text-slate-400 hover:text-white p-0.5 cursor-pointer shrink-0"
+                title="Dismiss"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

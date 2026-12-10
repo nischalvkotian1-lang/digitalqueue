@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../services/api';
+import { sendNurseTurnApprovedEmail } from '../services/emailService';
 import { Patient, DoctorOccupancy, StaffUser, Vitals } from '../types/queue';
 import {
   BellRing,
@@ -69,7 +70,15 @@ export const NurseDashboard: React.FC<NurseDashboardProps> = ({ currentUser }) =
     setIsLoading(true);
     try {
       const res = await api.nurseNotifyNext(patientId);
-      flashToast(`Turn alert sent to ${res.patient.token_number} (${res.patient.name})!`);
+      const pushCount = res.push_delivery?.delivered || 0;
+      const pushNote = pushCount > 0 ? ' · Device push delivered' : ' · Live alert pushed';
+      flashToast(`Notified ${res.patient.token_number} (${res.patient.name})${pushNote}`);
+      if (res.patient.email) {
+        void sendNurseTurnApprovedEmail(
+          res.patient,
+          res.patient.current_counter || `${res.patient.department} Consultation Area`
+        );
+      }
       loadOverview();
     } catch (err: any) {
       flashToast(err.message || 'No waiting patient to notify');
@@ -292,6 +301,12 @@ export const NurseDashboard: React.FC<NurseDashboardProps> = ({ currentUser }) =
                         <span>Status: <strong className="text-slate-700">{p.status.replace('_', ' ')}</strong></span>
                         <span>·</span>
                         <span className="font-mono tabular-nums">{waitMin}m</span>
+                        {p.push_subscribed && (
+                          <>
+                            <span>·</span>
+                            <span className="text-sky-700 font-semibold">Push Armed</span>
+                          </>
+                        )}
                         {p.notified && (
                           <>
                             <span>·</span>

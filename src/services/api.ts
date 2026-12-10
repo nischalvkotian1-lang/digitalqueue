@@ -200,7 +200,7 @@ class ApiService {
     name: string;
     age: number;
     gender: 'M' | 'F' | 'O';
-    phone?: string;
+    email: string;
     department: string;
     priority: string;
     chief_complaint?: string;
@@ -230,6 +230,23 @@ class ApiService {
   public async searchPatients(q: string): Promise<Patient[]> {
     const res = await fetch(`/api/patients-search?q=${encodeURIComponent(q)}`);
     return this.handleResponse<Patient[]>(res);
+  }
+
+  public async getVapidPublicKey(): Promise<{ publicKey: string }> {
+    const res = await fetch('/api/push/vapid-public-key');
+    return this.handleResponse<{ publicKey: string }>(res);
+  }
+
+  public async subscribePatientPush(
+    token_number: string,
+    subscription: PushSubscriptionJSON
+  ): Promise<{ success: boolean; token_number: string }> {
+    const res = await fetch('/api/push/subscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token_number, subscription })
+    });
+    return this.handleResponse(res);
   }
 
   // ======================== ADMIN API ========================
@@ -317,7 +334,13 @@ class ApiService {
     return this.handleResponse(res);
   }
 
-  public async nurseNotifyNext(patient_id?: number): Promise<{ success: boolean; patient: Patient }> {
+  public async nurseNotifyNext(
+    patient_id?: number
+  ): Promise<{
+    success: boolean;
+    patient: Patient;
+    push_delivery?: { attempted: number; delivered: number };
+  }> {
     const res = await fetch('/api/nurse/notify-next', {
       method: 'POST',
       headers: this.getHeaders(),

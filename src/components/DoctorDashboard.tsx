@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../services/api';
+import { sendDoctorCallEmail } from '../services/emailService';
 import { Patient, StaffUser, DoctorAvailability } from '../types/queue';
 import {
   Stethoscope,
@@ -101,6 +102,14 @@ export const DoctorDashboard: React.FC<DoctorDashboardProps> = ({ currentUser })
       });
       setActivePatient(patient);
       flashMsg(`Pulled ${patient.token_number} (${patient.name}) into consultation.`);
+      if (patient.email) {
+        void sendDoctorCallEmail(
+          patient,
+          doctorProfile.name,
+          doctorProfile.specialty,
+          doctorProfile.room_label
+        );
+      }
       loadWorkspace();
     } catch (err: any) {
       flashMsg(err.message || 'No waiting patients available');

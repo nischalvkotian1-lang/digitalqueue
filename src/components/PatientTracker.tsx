@@ -20,9 +20,10 @@ import {
 
 interface PatientTrackerProps {
   initialToken?: string;
+  onActiveTokenChange?: (tokenNumber: string) => void;
 }
 
-export const PatientTracker: React.FC<PatientTrackerProps> = ({ initialToken }) => {
+export const PatientTracker: React.FC<PatientTrackerProps> = ({ initialToken, onActiveTokenChange }) => {
   const [searchQuery, setSearchQuery] = useState(initialToken || '');
   const [searchResults, setSearchResults] = useState<Patient[]>([]);
   const [selectedPatient, setSelectedPatient] = useState<Patient | null>(null);
@@ -47,6 +48,8 @@ export const PatientTracker: React.FC<PatientTrackerProps> = ({ initialToken }) 
     dismissed: boolean;
   } | null>(null);
 
+  const [webPushArmed, setWebPushArmed] = useState(false);
+
   const selectedPatientRef = useRef<Patient | null>(null);
   const lastFiredNotifiedAtRef = useRef<number | null>(null);
 
@@ -54,12 +57,20 @@ export const PatientTracker: React.FC<PatientTrackerProps> = ({ initialToken }) 
     selectedPatientRef.current = selectedPatient;
   }, [selectedPatient]);
 
-  // Enable Turn Alerts button handler
+  // Enable Turn Alerts button handler — registers targeted Web Push for this particular patient token
   const handleEnableAlerts = async () => {
     patientAlert.unlockAudio();
-    const perm = await patientAlert.requestNotificationPermission();
-    setPermissionState(perm);
-    setAlertsEnabled(true);
+    const targetTok = selectedPatientRef.current?.token_number || searchQuery.trim();
+    if (targetTok) {
+      const result = await patientAlert.subscribeDeviceForToken(targetTok);
+      setPermissionState(result.permission);
+      setWebPushArmed(result.webPushRegistered);
+      setAlertsEnabled(true);
+    } else {
+      const perm = await patientAlert.requestNotificationPermission();
+      setPermissionState(perm);
+      setAlertsEnabled(true);
+    }
     patientAlert.playTurnChime();
   };
 
@@ -140,8 +151,14 @@ export const PatientTracker: React.FC<PatientTrackerProps> = ({ initialToken }) 
     try {
       const full = await api.getPatientDetails(id);
       setSelectedPatient(full);
+      onActiveTokenChange?.(full.token_number);
       setAuditLog((full as any).audit || []);
       await calculateQueuePosition(full);
+
+      // Silently bind existing push permission to this particular patient token
+      patientAlert.syncExistingSubscriptionForToken(full.token_number).then((ok) => {
+        if (ok) setWebPushArmed(true);
+      });
 
       // Show persistent banner if notified and still waiting/called
       if (full.notified && (full.status === 'WAITING' || full.status === 'CALLED')) {
@@ -305,14 +322,20 @@ export const PatientTracker: React.FC<PatientTrackerProps> = ({ initialToken }) 
           </div>
           <div>
             <h2 className="text-sm font-bold text-slate-900">
-              {alertsEnabled ? 'Turn Alerts Enabled' : 'Enable Turn Alerts on This Device'}
+              {alertsEnabled
+                ? webPushArmed && selectedPatient
+                  ? `Push Notifications Armed for ${selectedPatient.token_number}`
+                  : 'Turn Alerts Enabled'
+                : 'Enable Push Notifications on This Device'}
             </h2>
             <p className="text-xs text-slate-600 mt-0.5">
               {alertsEnabled
                 ? permissionState === 'granted'
-                  ? 'Browser push notifications, audio chime, and mobile vibration are armed for your turn.'
+                  ? webPushArmed
+                    ? 'Targeted background push notifications, audio chime, and vibration are linked to your token—even if you switch apps.'
+                    : 'Browser push notifications, audio chime, and mobile vibration are armed for your turn.'
                   : 'In-app audio chime, vibration, and full-screen alert banner are armed for your turn.'
-                : 'Allow push notifications and audio chimes so your phone alerts you the instant the nurse approves your turn.'}
+                : 'Allow push notifications and audio chimes so your device alerts you the instant the nurse approves your turn.'}
             </p>
           </div>
         </div>
@@ -347,7 +370,7 @@ export const PatientTracker: React.FC<PatientTrackerProps> = ({ initialToken }) 
             <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
             <input
               type="text"
-              placeholder="Enter Token Number (e.g. GEN-101), Name, or Phone Number..."
+              placeholder="Enter Token Number (e.g. GEN-101), Name, or Email Address..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               className="w-full text-sm bg-white border border-slate-200 rounded-xl pl-10 pr-4 py-3 text-slate-900 focus:border-slate-900 focus:outline-hidden"
@@ -375,6 +398,11 @@ export const PatientTracker: React.FC<PatientTrackerProps> = ({ initialToken }) 
               <div className="text-xs font-semibold text-slate-700 mt-1">
                 {selectedPatient.name} · {selectedPatient.department}
               </div>
+              {selectedPatient.email && (
+                <div className="text-[11px] font-mono text-slate-500 mt-0.5 truncate" title={selectedPatient.email}>
+                  {selectedPatient.email}
+                </div>
+              )}
             </div>
 
             <div className="border-b sm:border-b-0 lg:border-r border-slate-200 pb-4 lg:pb-0 lg:pr-4">
@@ -467,7 +495,7 @@ export const PatientTracker: React.FC<PatientTrackerProps> = ({ initialToken }) 
             {searchResults.length === 0 ? (
               <div className="py-12 flex flex-col items-center justify-center text-slate-400 text-xs text-center">
                 <User className="w-7 h-7 text-slate-300 mb-2 stroke-[1.5]" />
-                <span>Search by Token ID or phone number</span>
+                <span>Search by Token Number or Email Address</span>
               </div>
             ) : (
               searchResults.map((p) => {
@@ -508,6 +536,7 @@ export const PatientTracker: React.FC<PatientTrackerProps> = ({ initialToken }) 
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
                     Checked in at {new Date(selectedPatient.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    {selectedPatient.email ? ` · ${selectedPatient.email}` : ''}
                   </p>
                 </div>
 

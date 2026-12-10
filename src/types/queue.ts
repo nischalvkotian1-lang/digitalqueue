@@ -88,6 +88,7 @@ export interface Patient {
   name: string;
   age: number;
   gender: 'M' | 'F' | 'O';
+  email?: string;
   phone?: string;
   department: Department;
   priority: PriorityLevel;
@@ -98,6 +99,7 @@ export interface Patient {
   notified: boolean;
   notified_at?: number | null;
   notified_by?: string | null;
+  push_subscribed?: boolean;
   created_at: number;
   queued_at: number;
   called_at?: number | null;
