@@ -1,11 +1,15 @@
 import { 
   Patient, 
-  StationConfig, 
   CampMeta, 
-  PublicDisplayState, 
   CampAnalytics, 
   WsMessage,
-  StationType
+  StationType,
+  StaffRole,
+  StaffUser,
+  AuthSession,
+  DoctorOccupancy,
+  DoctorAvailability,
+  Vitals
 } from '../types/queue';
 
 type WsListener = (msg: WsMessage) => void;
@@ -15,9 +19,40 @@ class ApiService {
   private wsListeners: Set<WsListener> = new Set();
   private reconnectTimer: any = null;
   private isConnected: boolean = false;
+  // Strictly in-memory session token (clears automatically on page refresh)
+  private authToken: string | null = null;
 
   constructor() {
     this.connectWs();
+  }
+
+  public setAuthToken(token: string | null) {
+    this.authToken = token;
+  }
+
+  public getAuthToken(): string | null {
+    return this.authToken;
+  }
+
+  private getHeaders(json = true): Record<string, string> {
+    const headers: Record<string, string> = {};
+    if (json) headers['Content-Type'] = 'application/json';
+    if (this.authToken) {
+      headers['Authorization'] = `Bearer ${this.authToken}`;
+    }
+    return headers;
+  }
+
+  private async handleResponse<T>(res: Response): Promise<T> {
+    if (!res.ok) {
+      let msg = 'Request failed';
+      try {
+        const data = await res.json();
+        if (data?.error) msg = data.error;
+      } catch {}
+      throw new Error(msg);
+    }
+    return res.json();
   }
 
   // Connect to WebSocket server running on same host
@@ -62,7 +97,7 @@ class ApiService {
           this.ws.close();
         }
       };
-    } catch (e) {
+    } catch {
       this.scheduleReconnect();
     }
   }
@@ -97,38 +132,59 @@ class ApiService {
     return this.isConnected;
   }
 
-  // API Calls
+  // ======================== AUTH API ========================
+
+  public async loginStaff(params: {
+    identifier: string;
+    password: string;
+    role?: StaffRole;
+  }): Promise<AuthSession> {
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params)
+    });
+    const session = await this.handleResponse<AuthSession>(res);
+    this.setAuthToken(session.token);
+    return session;
+  }
+
+  public async registerStaff(params: {
+    name: string;
+    role: 'DOCTOR' | 'NURSE';
+    specialty: string;
+    email: string;
+    phone: string;
+    password: string;
+  }): Promise<{ user: StaffUser; admin_email: string; message: string }> {
+    const res = await fetch('/api/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params)
+    });
+    return this.handleResponse(res);
+  }
+
+  public async logoutStaff(): Promise<void> {
+    try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: this.getHeaders(false)
+      });
+    } catch {}
+    this.setAuthToken(null);
+  }
+
+  // ======================== SYSTEM & PUBLIC API ========================
+
   public async getStatus() {
     const res = await fetch('/api/status');
-    return res.json();
+    return this.handleResponse<any>(res);
   }
 
   public async getMeta(): Promise<CampMeta> {
     const res = await fetch('/api/meta');
-    return res.json();
-  }
-
-  public async updateMeta(data: Partial<CampMeta>): Promise<CampMeta> {
-    const res = await fetch('/api/meta', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data)
-    });
-    return res.json();
-  }
-
-  public async getStations(): Promise<StationConfig[]> {
-    const res = await fetch('/api/stations');
-    return res.json();
-  }
-
-  public async toggleStation(id: string, is_active: boolean) {
-    const res = await fetch('/api/stations/toggle', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id, is_active })
-    });
-    return res.json();
+    return this.handleResponse<CampMeta>(res);
   }
 
   public async getQueue(station?: StationType | 'ALL', department?: string): Promise<Patient[]> {
@@ -137,7 +193,7 @@ class ApiService {
     if (department && department !== 'All') params.append('department', department);
     
     const res = await fetch(`/api/queue?${params.toString()}`);
-    return res.json();
+    return this.handleResponse<Patient[]>(res);
   }
 
   public async registerPatient(data: {
@@ -154,128 +210,178 @@ class ApiService {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data)
     });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Failed to register patient');
-    }
-    return res.json();
+    return this.handleResponse<Patient>(res);
   }
 
-  public async callNext(params: {
-    station_id?: string;
-    station_type: StationType;
-    counter_label: string;
-    department?: string;
-    specific_patient_id?: number;
-  }): Promise<Patient> {
-    const res = await fetch('/api/queue/call-next', {
+  public async lookupPatient(identifier: string): Promise<{ patient: Patient }> {
+    const res = await fetch('/api/patients/lookup', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params)
+      body: JSON.stringify({ identifier })
     });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'No patient available');
-    }
-    return res.json();
-  }
-
-  public async recallPatient(params: {
-    patient_id: number;
-    counter_label?: string;
-    station_type?: StationType;
-  }): Promise<Patient> {
-    const res = await fetch('/api/queue/recall', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params)
-    });
-    return res.json();
-  }
-
-  public async startService(params: {
-    patient_id: number;
-    station_type: StationType;
-    counter_label: string;
-  }): Promise<Patient> {
-    const res = await fetch('/api/queue/start-service', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params)
-    });
-    return res.json();
-  }
-
-  public async forwardPatient(payload: {
-    patient_id: number;
-    current_station: StationType;
-    counter_label?: string;
-    next_station: StationType;
-    vitals_data?: any;
-    clinical_notes?: string;
-    diagnosis?: string;
-    prescriptions?: string[];
-    lab_tests?: string[];
-    doctor_name?: string;
-  }): Promise<Patient> {
-    const res = await fetch('/api/queue/forward', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-    return res.json();
-  }
-
-  public async markNoShow(params: {
-    patient_id: number;
-    station_type: StationType;
-    counter_label: string;
-  }) {
-    const res = await fetch('/api/queue/no-show', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params)
-    });
-    return res.json();
-  }
-
-  public async cancelPatient(patient_id: number, reason?: string) {
-    const res = await fetch('/api/queue/cancel', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ patient_id, reason })
-    });
-    return res.json();
-  }
-
-  public async getDisplayState(): Promise<PublicDisplayState> {
-    const res = await fetch('/api/display');
-    return res.json();
-  }
-
-  public async getAnalytics(): Promise<CampAnalytics> {
-    const res = await fetch('/api/analytics');
-    return res.json();
+    return this.handleResponse<{ patient: Patient }>(res);
   }
 
   public async getPatientDetails(id: number): Promise<Patient> {
     const res = await fetch(`/api/patients/${id}`);
-    return res.json();
+    return this.handleResponse<Patient>(res);
   }
 
   public async searchPatients(q: string): Promise<Patient[]> {
     const res = await fetch(`/api/patients-search?q=${encodeURIComponent(q)}`);
-    return res.json();
+    return this.handleResponse<Patient[]>(res);
+  }
+
+  // ======================== ADMIN API ========================
+
+  public async getAdminStaff(): Promise<{
+    pending: StaffUser[];
+    approved: StaffUser[];
+    rejected: StaffUser[];
+    emails: Array<{ id: number; to_email: string; subject: string; body: string; created_at: number }>;
+  }> {
+    const res = await fetch('/api/admin/staff', {
+      headers: this.getHeaders(false)
+    });
+    return this.handleResponse(res);
+  }
+
+  public async approveStaff(id: number): Promise<{ success: boolean; user: StaffUser }> {
+    const res = await fetch(`/api/admin/staff/${id}/approve`, {
+      method: 'POST',
+      headers: this.getHeaders()
+    });
+    return this.handleResponse(res);
+  }
+
+  public async rejectStaff(id: number): Promise<{ success: boolean; user: StaffUser }> {
+    const res = await fetch(`/api/admin/staff/${id}/reject`, {
+      method: 'POST',
+      headers: this.getHeaders()
+    });
+    return this.handleResponse(res);
+  }
+
+  public async getAnalytics(): Promise<CampAnalytics> {
+    const res = await fetch('/api/analytics', {
+      headers: this.getHeaders(false)
+    });
+    return this.handleResponse<CampAnalytics>(res);
   }
 
   public async seedCamp() {
-    const res = await fetch('/api/camp/seed', { method: 'POST' });
-    return res.json();
+    const res = await fetch('/api/camp/seed', {
+      method: 'POST',
+      headers: this.getHeaders()
+    });
+    return this.handleResponse<any>(res);
   }
 
   public async resetCamp() {
-    const res = await fetch('/api/camp/reset', { method: 'POST' });
-    return res.json();
+    const res = await fetch('/api/camp/reset', {
+      method: 'POST',
+      headers: this.getHeaders()
+    });
+    return this.handleResponse<any>(res);
+  }
+
+  public async downloadExport(format: 'json' | 'csv') {
+    const endpoint = format === 'csv' ? '/api/camp/export-csv' : '/api/camp/export';
+    const res = await fetch(endpoint, {
+      headers: this.getHeaders(false)
+    });
+    if (!res.ok) throw new Error('Export failed');
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `aegis_camp_export_${Date.now()}.${format}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  // ======================== NURSE API ========================
+
+  public async getNurseOverview(): Promise<{
+    in_patients: Patient[];
+    out_patients: Patient[];
+    waiting_queue: Patient[];
+    next_waiting_patient: Patient | null;
+    doctor_occupancy: DoctorOccupancy[];
+  }> {
+    const res = await fetch('/api/nurse/overview', {
+      headers: this.getHeaders(false)
+    });
+    return this.handleResponse(res);
+  }
+
+  public async nurseNotifyNext(patient_id?: number): Promise<{ success: boolean; patient: Patient }> {
+    const res = await fetch('/api/nurse/notify-next', {
+      method: 'POST',
+      headers: this.getHeaders(),
+      body: JSON.stringify(patient_id ? { patient_id } : {})
+    });
+    return this.handleResponse(res);
+  }
+
+  public async saveNurseVitals(patient_id: number, vitals_data: Vitals) {
+    const res = await fetch('/api/nurse/vitals', {
+      method: 'POST',
+      headers: this.getHeaders(),
+      body: JSON.stringify({ patient_id, vitals_data })
+    });
+    return this.handleResponse(res);
+  }
+
+  // ======================== DOCTOR API ========================
+
+  public async getDoctorWorkspace(specialty?: string): Promise<{
+    doctor: StaffUser;
+    active_patient: Patient | null;
+    waiting_queue: Patient[];
+    completed_today: number;
+  }> {
+    const params = specialty ? `?specialty=${encodeURIComponent(specialty)}` : '';
+    const res = await fetch(`/api/doctor/workspace${params}`, {
+      headers: this.getHeaders(false)
+    });
+    return this.handleResponse(res);
+  }
+
+  public async setDoctorAvailability(availability: DoctorAvailability) {
+    const res = await fetch('/api/doctor/availability', {
+      method: 'POST',
+      headers: this.getHeaders(),
+      body: JSON.stringify({ availability })
+    });
+    return this.handleResponse(res);
+  }
+
+  public async doctorCallNext(params?: { specific_patient_id?: number; specialty?: string }): Promise<Patient> {
+    const res = await fetch('/api/doctor/call-next', {
+      method: 'POST',
+      headers: this.getHeaders(),
+      body: JSON.stringify(params || {})
+    });
+    return this.handleResponse<Patient>(res);
+  }
+
+  public async doctorDisposition(payload: {
+    patient_id: number;
+    action: 'PHARMACY' | 'LAB' | 'DISCHARGED' | 'NO_SHOW';
+    clinical_notes?: string;
+    diagnosis?: string;
+    prescriptions?: string[];
+    lab_tests?: string[];
+  }): Promise<{ success: boolean; patient: Patient }> {
+    const res = await fetch('/api/doctor/disposition', {
+      method: 'POST',
+      headers: this.getHeaders(),
+      body: JSON.stringify(payload)
+    });
+    return this.handleResponse(res);
   }
 }
 

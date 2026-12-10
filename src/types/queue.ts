@@ -4,6 +4,12 @@ export type TokenStatus = 'WAITING' | 'CALLED' | 'IN_SERVICE' | 'COMPLETED' | 'N
 
 export type PriorityLevel = 'NORMAL' | 'URGENT' | 'ELDERLY' | 'PREGNANT' | 'PEDIATRIC';
 
+export type StaffRole = 'ADMIN' | 'DOCTOR' | 'NURSE';
+
+export type ApprovalStatus = 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED';
+
+export type DoctorAvailability = 'AVAILABLE' | 'WITH_PATIENT' | 'ON_BREAK';
+
 export type Department = 
   | 'General Medicine'
   | 'Ophthalmology'
@@ -12,6 +18,34 @@ export type Department =
   | 'Dental'
   | 'Cardiology'
   | 'Orthopedics';
+
+export interface StaffUser {
+  id: number;
+  name: string;
+  role: StaffRole;
+  specialty: string;
+  email: string;
+  phone: string;
+  status: ApprovalStatus;
+  availability: DoctorAvailability;
+  room_label?: string | null;
+  created_at: number;
+}
+
+export interface DoctorOccupancy {
+  id: number;
+  name: string;
+  specialty: string;
+  room_label: string;
+  availability: DoctorAvailability;
+  current_token?: string | null;
+  current_patient_name?: string | null;
+}
+
+export interface AuthSession {
+  token: string;
+  user: StaffUser;
+}
 
 export interface Vitals {
   bp_systolic?: number | null;
@@ -61,6 +95,9 @@ export interface Patient {
   current_station: StationType;
   current_counter?: string | null;
   status: TokenStatus;
+  notified: boolean;
+  notified_at?: number | null;
+  notified_by?: string | null;
   created_at: number;
   queued_at: number;
   called_at?: number | null;
@@ -88,38 +125,17 @@ export interface CampMeta {
   emergency_note: string;
 }
 
-export interface PublicDisplayState {
-  now_serving: Array<{
-    token_number: string;
-    patient_name: string;
-    station_name: string;
-    counter_label: string;
-    department: string;
-    priority: PriorityLevel;
-    called_at: number;
-  }>;
-  upcoming_by_station: Record<string, Array<{
-    token_number: string;
-    priority: PriorityLevel;
-    queued_at: number;
-  }>>;
-  recent_calls: Array<{
-    token_number: string;
-    counter_label: string;
-    called_at: number;
-  }>;
-  announcement: string;
-  active_counters_count: number;
-  total_waiting: number;
-}
-
 export interface CampAnalytics {
   total_registered: number;
+  in_patients: number;
+  out_patients: number;
   currently_waiting: number;
   in_service: number;
   completed: number;
   no_show: number;
   cancelled: number;
+  active_doctors: number;
+  pending_staff_approvals: number;
   avg_wait_time_minutes: number;
   avg_service_time_minutes: number;
   station_stats: Array<{
@@ -142,6 +158,15 @@ export interface CampAnalytics {
 }
 
 export interface WsMessage {
-  type: 'INIT' | 'QUEUE_UPDATED' | 'PATIENT_CALLED' | 'META_UPDATED' | 'STATION_STATUS_CHANGED';
+  type:
+    | 'INIT'
+    | 'CONNECTED'
+    | 'QUEUE_UPDATED'
+    | 'PATIENT_CALLED'
+    | 'TURN_NOTIFIED'
+    | 'STAFF_UPDATED'
+    | 'DOCTOR_OCCUPANCY_UPDATED'
+    | 'META_UPDATED'
+    | 'STATION_STATUS_CHANGED';
   data?: any;
 }

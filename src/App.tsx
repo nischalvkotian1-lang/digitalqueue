@@ -1,32 +1,36 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Navbar, NavTab } from './components/Navbar';
-import { RegistrationPortal } from './components/RegistrationPortal';
-import { StationOperatorPortal } from './components/StationOperatorPortal';
-import { PublicDisplayBoard } from './components/PublicDisplayBoard';
-import { AnalyticsPortal } from './components/AnalyticsPortal';
+import { Navbar, AppView } from './components/Navbar';
+import { PatientLandingPortal } from './components/PatientLandingPortal';
 import { PatientTracker } from './components/PatientTracker';
+import { AdminDashboard } from './components/AdminDashboard';
+import { NurseDashboard } from './components/NurseDashboard';
+import { DoctorDashboard } from './components/DoctorDashboard';
+import { StaffAuthModal } from './components/StaffAuthModal';
 import { LanConnectModal } from './components/LanConnectModal';
-import { LoginModal } from './components/LoginModal';
 import { api } from './services/api';
-import { CampMeta } from './types/queue';
-
-const PROTECTED_TABS: NavTab[] = ['station', 'analytics'];
+import { AuthSession, CampMeta, StaffRole, StaffUser } from './types/queue';
+import { MailCheck, X } from 'lucide-react';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<NavTab>('register');
+  const [activeView, setActiveView] = useState<AppView>('landing');
   const [trackedToken, setTrackedToken] = useState<string>('');
   const [isLanModalOpen, setIsLanModalOpen] = useState(false);
   const [isWsConnected, setIsWsConnected] = useState(false);
   const [meta, setMeta] = useState<CampMeta | null>(null);
 
-  // Pure in-memory ephemeral authentication state (strictly resets on every page reload/refresh)
-  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
-  const isAuthenticatedRef = useRef<boolean>(false);
+  // Strictly in-memory staff session (clears automatically on page refresh)
+  const [currentStaff, setCurrentStaff] = useState<StaffUser | null>(null);
+  const currentStaffRef = useRef<StaffUser | null>(null);
 
-  const [isLoginModalOpen, setIsLoginModalOpen] = useState(false);
-  const [pendingTab, setPendingTab] = useState<NavTab | null>(null);
+  // Staff Auth Modal state
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authModalRole, setAuthModalRole] = useState<StaffRole>('ADMIN');
+  const [authModalMode, setAuthModalMode] = useState<'login' | 'register'>('login');
 
-  // Clear any legacy persistent storage on startup
+  // Visual toast banner for staff verification email dispatch
+  const [globalNotice, setGlobalNotice] = useState<string>('');
+
+  // Ensure any legacy storage keys are cleared on mount (strict session ephemerality)
   useEffect(() => {
     try {
       localStorage.removeItem('aegis_auth_authenticated');
@@ -34,72 +38,124 @@ export default function App() {
     } catch {}
   }, []);
 
-  const setAuthSession = (val: boolean) => {
-    setIsAuthenticated(val);
-    isAuthenticatedRef.current = val;
+  const updateStaffSession = (user: StaffUser | null) => {
+    setCurrentStaff(user);
+    currentStaffRef.current = user;
   };
 
-  // Route guarding navigation handler
-  const navigateToTab = (tab: NavTab) => {
-    if (PROTECTED_TABS.includes(tab) && !isAuthenticatedRef.current) {
-      setPendingTab(tab);
-      setIsLoginModalOpen(true);
-      return;
+  const openStaffAuth = (role: StaffRole, mode: 'login' | 'register') => {
+    setAuthModalRole(role);
+    setAuthModalMode(role === 'ADMIN' ? 'login' : mode);
+    setAuthModalOpen(true);
+  };
+
+  const handleNavigate = (view: AppView) => {
+    const staff = currentStaffRef.current;
+
+    if (view === 'admin') {
+      if (!staff || staff.role !== 'ADMIN') {
+        openStaffAuth('ADMIN', 'login');
+        return;
+      }
+    } else if (view === 'nurse') {
+      if (!staff || staff.role !== 'NURSE') {
+        openStaffAuth('NURSE', 'login');
+        return;
+      }
+    } else if (view === 'doctor') {
+      if (!staff || staff.role !== 'DOCTOR') {
+        openStaffAuth('DOCTOR', 'login');
+        return;
+      }
     }
 
-    setActiveTab(tab);
-    window.location.hash = tab;
+    setActiveView(view);
+    if (view === 'landing') {
+      window.history.replaceState(null, '', '/');
+    } else {
+      window.location.hash = view;
+    }
   };
 
-  // Sync with URL hash or query params (e.g. /#tracker?token=GEN-110, ?token=GEN-110, /#station)
+  const handleOpenTrackerWithToken = (tokenNumber: string) => {
+    setTrackedToken(tokenNumber);
+    setActiveView('tracker');
+    window.location.hash = `tracker?token=${encodeURIComponent(tokenNumber)}`;
+  };
+
+  // URL hash & pathname sync
   useEffect(() => {
     const handleUrlRouting = () => {
-      let route: NavTab | null = null;
+      let targetView: AppView | null = null;
       let token = '';
 
-      // 1. Check search params: ?token=GEN-110
-      if (typeof window !== 'undefined' && window.location.search) {
-        const searchParams = new URLSearchParams(window.location.search);
-        const searchToken = searchParams.get('token');
-        if (searchToken) {
-          token = searchToken;
-          route = 'tracker';
+      if (typeof window !== 'undefined' && window.location.pathname) {
+        const seg = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/')[0];
+        if (seg === 'display' || seg === 'register') {
+          window.history.replaceState(null, '', '/');
+          setActiveView('landing');
+          return;
+        } else if (seg === 'tracker' || seg === 'admin' || seg === 'nurse' || seg === 'doctor') {
+          targetView = seg as AppView;
+        } else if (seg === 'analytics') {
+          targetView = 'admin';
+        } else if (seg === 'station') {
+          targetView = 'doctor';
         }
       }
 
-      // 2. Check hash route: #tracker?token=GEN-110 or #display or #station or #login
+      if (typeof window !== 'undefined' && window.location.search) {
+        const sp = new URLSearchParams(window.location.search);
+        const searchTok = sp.get('token');
+        if (searchTok) {
+          token = searchTok;
+          targetView = 'tracker';
+        }
+      }
+
       if (typeof window !== 'undefined' && window.location.hash) {
         const rawHash = window.location.hash.replace(/^#/, '');
         const [hashRoute, hashQuery] = rawHash.split('?');
 
-        if (hashRoute === 'login') {
-          setIsLoginModalOpen(true);
-          setPendingTab('station');
-        } else if (['register', 'station', 'display', 'analytics', 'tracker'].includes(hashRoute)) {
-          route = hashRoute as NavTab;
+        if (hashRoute === 'display' || hashRoute === 'register') {
+          window.history.replaceState(null, '', '/');
+          setActiveView('landing');
+          return;
+        } else if (hashRoute === 'tracker') {
+          targetView = 'tracker';
+        } else if (hashRoute === 'admin' || hashRoute === 'analytics') {
+          targetView = 'admin';
+        } else if (hashRoute === 'nurse') {
+          targetView = 'nurse';
+        } else if (hashRoute === 'doctor' || hashRoute === 'station') {
+          targetView = 'doctor';
         }
 
         if (hashQuery) {
-          const hashParams = new URLSearchParams(hashQuery);
-          const hashToken = hashParams.get('token');
-          if (hashToken) {
-            token = hashToken;
-            route = 'tracker';
+          const hp = new URLSearchParams(hashQuery);
+          const hashTok = hp.get('token');
+          if (hashTok) {
+            token = hashTok;
+            targetView = 'tracker';
           }
         }
       }
 
-      if (token) {
-        setTrackedToken(token);
-      }
+      if (token) setTrackedToken(token);
 
-      if (route) {
-        // Guard protected routes using purely in-memory authentication state
-        if (PROTECTED_TABS.includes(route) && !isAuthenticatedRef.current) {
-          setPendingTab(route);
-          setIsLoginModalOpen(true);
+      if (targetView) {
+        const staff = currentStaffRef.current;
+        if (targetView === 'admin' && staff?.role !== 'ADMIN') {
+          openStaffAuth('ADMIN', 'login');
+          setActiveView('landing');
+        } else if (targetView === 'nurse' && staff?.role !== 'NURSE') {
+          openStaffAuth('NURSE', 'login');
+          setActiveView('landing');
+        } else if (targetView === 'doctor' && staff?.role !== 'DOCTOR') {
+          openStaffAuth('DOCTOR', 'login');
+          setActiveView('landing');
         } else {
-          setActiveTab(route);
+          setActiveView(targetView);
         }
       }
     };
@@ -113,45 +169,33 @@ export default function App() {
     };
   }, []);
 
-  const handleLoginSuccess = () => {
-    setAuthSession(true);
-    setIsLoginModalOpen(false);
-    const dest = pendingTab || 'station';
-    setActiveTab(dest);
+  const handleStaffAuthSuccess = (session: AuthSession) => {
+    updateStaffSession(session.user);
+    setAuthModalOpen(false);
+    const dest = session.user.role.toLowerCase() as AppView;
+    setActiveView(dest);
     window.location.hash = dest;
-    setPendingTab(null);
   };
 
-  const handleLoginCancel = () => {
-    setIsLoginModalOpen(false);
-    setPendingTab(null);
-    // Keep user on safe active tab in hash
-    if (PROTECTED_TABS.includes(activeTab)) {
-      setActiveTab('register');
-      window.location.hash = 'register';
-    } else {
-      window.location.hash = activeTab;
-    }
+  const handleRegistrationPending = (msg: string) => {
+    setGlobalNotice(msg);
   };
 
-  const handleLogout = () => {
-    setAuthSession(false);
-    setActiveTab('register');
-    window.location.hash = 'register';
-  };
-
-  const loadMeta = () => {
-    api.getMeta().then(data => setMeta(data)).catch(err => console.warn(err));
+  const handleLogout = async () => {
+    await api.logoutStaff();
+    updateStaffSession(null);
+    setActiveView('landing');
+    window.history.replaceState(null, '', '/');
   };
 
   useEffect(() => {
-    loadMeta();
+    api.getMeta().then(setMeta).catch(() => {});
     setIsWsConnected(api.getIsWsConnected());
 
     const unsubscribe = api.subscribe((msg) => {
       setIsWsConnected(api.getIsWsConnected());
       if (msg.type === 'META_UPDATED') {
-        loadMeta();
+        api.getMeta().then(setMeta).catch(() => {});
       }
     });
 
@@ -165,48 +209,62 @@ export default function App() {
     };
   }, []);
 
-  const getTargetTabTitle = (tab: NavTab | null) => {
-    switch (tab) {
-      case 'station': return 'Station Desk (Operators & Doctors)';
-      case 'analytics': return 'Supervisor Operations & Analytics';
-      default: return 'Restricted Staff Area';
-    }
-  };
-
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col font-sans">
-      {/* Top Bar Navigation */}
       <Navbar
-        activeTab={activeTab}
-        onTabChange={navigateToTab}
+        activeView={activeView}
+        onNavigate={handleNavigate}
+        onOpenStaffAuth={openStaffAuth}
         onOpenLanModal={() => setIsLanModalOpen(true)}
         isWsConnected={isWsConnected}
-        isAuthenticated={isAuthenticated}
+        currentStaff={currentStaff}
         onLogout={handleLogout}
       />
 
-      {/* Main View Area */}
+      {/* Global Verification Email Dispatch Banner */}
+      {globalNotice && (
+        <div className="bg-emerald-950 text-emerald-50 border-b border-emerald-800 px-4 sm:px-6 py-2.5">
+          <div className="max-w-7xl mx-auto flex items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2">
+              <MailCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span className="font-medium">{globalNotice}</span>
+            </div>
+            <button
+              onClick={() => setGlobalNotice('')}
+              className="text-emerald-300 hover:text-white p-1 cursor-pointer"
+              title="Dismiss"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       <main className="flex-1">
-        {activeTab === 'register' && <RegistrationPortal meta={meta} />}
-        {activeTab === 'station' && (
-          isAuthenticated ? <StationOperatorPortal /> : <RegistrationPortal meta={meta} />
+        {activeView === 'landing' && (
+          <PatientLandingPortal meta={meta} onOpenTracker={handleOpenTrackerWithToken} />
         )}
-        {activeTab === 'display' && <PublicDisplayBoard />}
-        {activeTab === 'analytics' && (
-          isAuthenticated ? <AnalyticsPortal meta={meta} onMetaUpdated={loadMeta} /> : <RegistrationPortal meta={meta} />
+        {activeView === 'tracker' && <PatientTracker initialToken={trackedToken} />}
+        {activeView === 'admin' && currentStaff?.role === 'ADMIN' && (
+          <AdminDashboard currentUser={currentStaff} />
         )}
-        {activeTab === 'tracker' && <PatientTracker initialToken={trackedToken} />}
+        {activeView === 'nurse' && currentStaff?.role === 'NURSE' && (
+          <NurseDashboard currentUser={currentStaff} />
+        )}
+        {activeView === 'doctor' && currentStaff?.role === 'DOCTOR' && (
+          <DoctorDashboard currentUser={currentStaff} />
+        )}
       </main>
 
-      {/* Staff Password Login Gate Modal */}
-      <LoginModal
-        isOpen={isLoginModalOpen}
-        targetTabName={getTargetTabTitle(pendingTab)}
-        onSuccess={handleLoginSuccess}
-        onCancel={handleLoginCancel}
+      <StaffAuthModal
+        isOpen={authModalOpen}
+        role={authModalRole}
+        initialMode={authModalMode}
+        onSuccess={handleStaffAuthSuccess}
+        onRegistrationPending={handleRegistrationPending}
+        onClose={() => setAuthModalOpen(false)}
       />
 
-      {/* LAN Setup Modal */}
       <LanConnectModal
         isOpen={isLanModalOpen}
         onClose={() => setIsLanModalOpen(false)}

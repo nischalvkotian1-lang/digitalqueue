@@ -1,8 +1,10 @@
 import express from 'express';
+import type { Request, Response, NextFunction } from 'express';
 import http from 'http';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
+import crypto from 'crypto';
 import Database from 'better-sqlite3';
 import { WebSocketServer, WebSocket } from 'ws';
 import { fileURLToPath } from 'url';
@@ -27,7 +29,26 @@ const db = new Database(dbPath);
 // Enable WAL mode for high concurrent performance on local LAN
 db.pragma('journal_mode = WAL');
 
-// Create database schema
+// ======================== PASSWORD HASHING HELPERS ========================
+
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${hash}`;
+}
+
+function verifyPassword(password: string, stored: string): boolean {
+  const parts = stored.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, originalHex] = parts;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const original = Buffer.from(originalHex, 'hex');
+  if (derived.length !== original.length) return false;
+  return crypto.timingSafeEqual(derived, original);
+}
+
+// ======================== DATABASE SCHEMA & MIGRATIONS ========================
+
 db.exec(`
   CREATE TABLE IF NOT EXISTS camp_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -48,6 +69,29 @@ db.exec(`
     is_active INTEGER NOT NULL DEFAULT 1
   );
 
+  CREATE TABLE IF NOT EXISTS staff_users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('ADMIN', 'DOCTOR', 'NURSE')),
+    specialty TEXT NOT NULL DEFAULT 'General Medicine',
+    email TEXT UNIQUE NOT NULL,
+    phone TEXT UNIQUE NOT NULL,
+    password_hash TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING_APPROVAL' CHECK (status IN ('PENDING_APPROVAL', 'APPROVED', 'REJECTED')),
+    availability TEXT NOT NULL DEFAULT 'AVAILABLE' CHECK (availability IN ('AVAILABLE', 'WITH_PATIENT', 'ON_BREAK')),
+    room_label TEXT,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS email_notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    to_email TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    staff_user_id INTEGER,
+    created_at INTEGER NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS patients (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     token_number TEXT UNIQUE NOT NULL,
@@ -61,6 +105,9 @@ db.exec(`
     current_station TEXT NOT NULL,
     current_counter TEXT,
     status TEXT NOT NULL,
+    notified INTEGER NOT NULL DEFAULT 0,
+    notified_at INTEGER,
+    notified_by TEXT,
     created_at INTEGER NOT NULL,
     queued_at INTEGER NOT NULL,
     called_at INTEGER,
@@ -111,6 +158,22 @@ db.exec(`
   );
 `);
 
+// Safe migrations for existing SQLite databases created before notification columns
+const patientColumns = db.prepare(`PRAGMA table_info(patients)`).all() as Array<{ name: string }>;
+const patientColSet = new Set(patientColumns.map(c => c.name));
+if (!patientColSet.has('notified')) {
+  db.exec(`ALTER TABLE patients ADD COLUMN notified INTEGER NOT NULL DEFAULT 0`);
+}
+if (!patientColSet.has('notified_at')) {
+  db.exec(`ALTER TABLE patients ADD COLUMN notified_at INTEGER`);
+}
+if (!patientColSet.has('notified_by')) {
+  db.exec(`ALTER TABLE patients ADD COLUMN notified_by TEXT`);
+}
+if (!patientColSet.has('doctor_id')) {
+  db.exec(`ALTER TABLE patients ADD COLUMN doctor_id INTEGER`);
+}
+
 // Seed default camp meta if missing
 const metaCount = db.prepare('SELECT COUNT(*) as count FROM camp_meta').get() as { count: number };
 if (metaCount.count === 0) {
@@ -121,7 +184,7 @@ if (metaCount.count === 0) {
     'Aegis Community Health Camp',
     'Sector 4 Field Center & Mobile Unit',
     new Date().toISOString().split('T')[0],
-    'Welcome to AegisField Camp. Please wait for your token on the display screen. Keep your receipt safe.',
+    'Welcome to AegisField Camp. Scan your receipt QR code to track your live queue status.',
     'Urgent emergency cases please report directly to Triage Station 1'
   );
 }
@@ -151,7 +214,96 @@ if (stationCount.count === 0) {
   }
 }
 
-// WebSocket Server initialization
+// Seed sole pre-configured primary Administrator + 1 pre-approved demo Doctor + 1 pre-approved demo Nurse
+const ADMIN_EMAIL = 'nischalvkotian1@gmail.com';
+const ADMIN_PHONE = '9019516060';
+const ADMIN_NAME = 'Nischal';
+const DEFAULT_PASS = (process.env.ADMIN_PASSWORD && process.env.ADMIN_PASSWORD.trim()) || 'dqms123';
+
+function seedStaffUsers() {
+  const now = Date.now();
+  const existingAdmin = db.prepare(`SELECT id FROM staff_users WHERE role = 'ADMIN'`).get();
+  if (!existingAdmin) {
+    db.prepare(`
+      INSERT INTO staff_users (name, role, specialty, email, phone, password_hash, status, availability, room_label, created_at)
+      VALUES (?, 'ADMIN', 'Chief Software Officer', ?, ?, ?, 'APPROVED', 'AVAILABLE', 'Command Desk', ?)
+    `).run(ADMIN_NAME, ADMIN_EMAIL, ADMIN_PHONE, hashPassword(DEFAULT_PASS), now);
+  }
+
+  const existingDoctor = db.prepare(`SELECT id FROM staff_users WHERE email = ?`).get('doctor@aegis.camp');
+  if (!existingDoctor) {
+    db.prepare(`
+      INSERT INTO staff_users (name, role, specialty, email, phone, password_hash, status, availability, room_label, created_at)
+      VALUES (?, 'DOCTOR', 'General Medicine', ?, ?, ?, 'APPROVED', 'AVAILABLE', 'Room 1', ?)
+    `).run('Dr. Ramesh Kumar', 'doctor@aegis.camp', '9876500001', hashPassword('dqms123'), now);
+  }
+
+  const existingNurse = db.prepare(`SELECT id FROM staff_users WHERE email = ?`).get('nurse@aegis.camp');
+  if (!existingNurse) {
+    db.prepare(`
+      INSERT INTO staff_users (name, role, specialty, email, phone, password_hash, status, availability, room_label, created_at)
+      VALUES (?, 'NURSE', 'Triage & Flow Control', ?, ?, ?, 'APPROVED', 'AVAILABLE', 'Triage Desk A', ?)
+    `).run('Nurse Priya', 'nurse@aegis.camp', '9876500002', hashPassword('dqms123'), now);
+  }
+}
+
+seedStaffUsers();
+
+// ======================== IN-MEMORY SESSION STORE ========================
+
+interface SessionRecord {
+  userId: number;
+  role: 'ADMIN' | 'DOCTOR' | 'NURSE';
+  createdAt: number;
+}
+
+const activeSessions = new Map<string, SessionRecord>();
+
+interface AuthenticatedRequest extends Request {
+  staffUser?: any;
+  sessionToken?: string;
+}
+
+function getBearerToken(req: Request): string | null {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  return null;
+}
+
+function sanitizeStaffUser(row: any) {
+  if (!row) return null;
+  const { password_hash, ...safe } = row;
+  return safe;
+}
+
+function requireRole(...allowedRoles: Array<'ADMIN' | 'DOCTOR' | 'NURSE'>) {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    const token = getBearerToken(req);
+    if (!token) {
+      return res.status(401).json({ error: 'Authentication required' });
+    }
+    const session = activeSessions.get(token);
+    if (!session) {
+      return res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+    }
+    const user = db.prepare('SELECT * FROM staff_users WHERE id = ?').get(session.userId) as any;
+    if (!user || user.status !== 'APPROVED') {
+      activeSessions.delete(token);
+      return res.status(403).json({ error: 'Account is not approved for access' });
+    }
+    if (allowedRoles.length > 0 && !allowedRoles.includes(user.role)) {
+      return res.status(403).json({ error: 'Insufficient role permissions' });
+    }
+    req.staffUser = sanitizeStaffUser(user);
+    req.sessionToken = token;
+    next();
+  };
+}
+
+// ======================== WEBSOCKET SERVER ========================
+
 const wss = new WebSocketServer({ server });
 
 function broadcast(type: string, data?: any) {
@@ -168,11 +320,11 @@ function broadcast(type: string, data?: any) {
 }
 
 wss.on('connection', (ws) => {
-  // Send welcome / ping packet
   ws.send(JSON.stringify({ type: 'CONNECTED', timestamp: Date.now() }));
 });
 
-// Helper function to log audit trail
+// ======================== HELPERS ========================
+
 function logAudit(patientId: number, tokenNumber: string, action: string, station: string, counter: string, details?: string) {
   db.prepare(`
     INSERT INTO audit_log (patient_id, token_number, action, station, counter, details, timestamp)
@@ -180,7 +332,6 @@ function logAudit(patientId: number, tokenNumber: string, action: string, statio
   `).run(patientId, tokenNumber, action, station, counter, details || '', Date.now());
 }
 
-// Helper: Department prefix
 function getPrefixForDepartment(dept: string): string {
   switch (dept) {
     case 'General Medicine': return 'GEN';
@@ -194,13 +345,11 @@ function getPrefixForDepartment(dept: string): string {
   }
 }
 
-// Helper: Local IP addresses
 function getLocalIps(): string[] {
   const interfaces = os.networkInterfaces();
   const addresses: string[] = [];
   for (const name of Object.keys(interfaces)) {
     for (const net of interfaces[name] || []) {
-      // Skip internal (i.e. 127.0.0.1) and non-ipv4
       if (net.family === 'IPv4' && !net.internal) {
         addresses.push(net.address);
       }
@@ -212,8 +361,6 @@ function getLocalIps(): string[] {
   return addresses;
 }
 
-// Priority rank helper for SQL queries
-// URGENT=1, ELDERLY=2, PREGNANT=3, PEDIATRIC=4, NORMAL=5
 const PRIORITY_ORDER_SQL = `
   CASE priority
     WHEN 'URGENT' THEN 1
@@ -224,10 +371,62 @@ const PRIORITY_ORDER_SQL = `
   END
 `;
 
-// ======================== API ROUTES ========================
+function formatPatientRow(r: any) {
+  if (!r) return null;
+  return {
+    ...r,
+    notified: Boolean(r.notified),
+    vitals: (r.bp_systolic || r.pulse || r.temperature || r.spo2 || r.blood_sugar || r.weight) ? {
+      bp_systolic: r.bp_systolic ?? null,
+      bp_diastolic: r.bp_diastolic ?? null,
+      pulse: r.pulse ?? null,
+      temperature: r.temperature ?? null,
+      spo2: r.spo2 ?? null,
+      blood_sugar: r.blood_sugar ?? null,
+      weight: r.weight ?? null,
+      notes: r.vitals_notes ?? null
+    } : null
+  };
+}
 
-// System & Network Status
-app.get('/api/status', (req, res) => {
+function getDoctorOccupancyList() {
+  const doctors = db.prepare(`
+    SELECT id, name, specialty, room_label, availability
+    FROM staff_users
+    WHERE role = 'DOCTOR' AND status = 'APPROVED'
+    ORDER BY id ASC
+  `).all() as any[];
+
+  const activePatients = db.prepare(`
+    SELECT id, token_number, name, current_counter, doctor_id
+    FROM patients
+    WHERE current_station = 'CONSULTATION' AND status IN ('CALLED', 'IN_SERVICE')
+  `).all() as any[];
+
+  return doctors.map((doc, idx) => {
+    const roomLabel = doc.room_label || `Room ${idx + 1}`;
+    const active = activePatients.find(
+      p => p.doctor_id === doc.id || (p.current_counter && p.current_counter === roomLabel)
+    );
+    const derivedAvailability = active
+      ? 'WITH_PATIENT'
+      : (doc.availability === 'ON_BREAK' ? 'ON_BREAK' : 'AVAILABLE');
+
+    return {
+      id: doc.id,
+      name: doc.name,
+      specialty: doc.specialty,
+      room_label: roomLabel,
+      availability: derivedAvailability,
+      current_token: active ? active.token_number : null,
+      current_patient_name: active ? active.name : null
+    };
+  });
+}
+
+// ======================== PUBLIC SYSTEM & AUTH ROUTES ========================
+
+app.get('/api/status', (_req, res) => {
   const ips = getLocalIps();
   res.json({
     status: 'ONLINE',
@@ -241,13 +440,12 @@ app.get('/api/status', (req, res) => {
   });
 });
 
-// Camp Meta
-app.get('/api/meta', (req, res) => {
+app.get('/api/meta', (_req, res) => {
   const meta = db.prepare('SELECT * FROM camp_meta WHERE id = 1').get();
   res.json(meta);
 });
 
-app.post('/api/meta', (req, res) => {
+app.post('/api/meta', requireRole('ADMIN'), (req, res) => {
   const { title, location, date, announcement, emergency_note } = req.body;
   db.prepare(`
     UPDATE camp_meta 
@@ -264,76 +462,626 @@ app.post('/api/meta', (req, res) => {
   res.json(updated);
 });
 
-// Stations list & management
-app.get('/api/stations', (req, res) => {
-  const stations = db.prepare('SELECT * FROM stations ORDER BY station_type, name').all();
-  res.json(stations);
+// Staff Login (Admin, Doctor, Nurse)
+app.post('/api/auth/login', (req, res) => {
+  const { identifier, password, role } = req.body || {};
+  if (!identifier || !password) {
+    return res.status(400).json({ error: 'Email/phone and password are required' });
+  }
+
+  const normalizedId = String(identifier).trim().toLowerCase();
+  const normalizedPhone = String(identifier).trim();
+
+  const user = db.prepare(`
+    SELECT * FROM staff_users
+    WHERE lower(email) = ? OR phone = ?
+    LIMIT 1
+  `).get(normalizedId, normalizedPhone) as any;
+
+  if (!user || !verifyPassword(String(password), user.password_hash)) {
+    return res.status(401).json({ error: 'Invalid credentials. Please verify your email/phone and password.' });
+  }
+
+  if (role && user.role !== role) {
+    return res.status(403).json({
+      error: `This account is registered as ${user.role}. Please sign in through the ${user.role} portal.`
+    });
+  }
+
+  if (user.status === 'PENDING_APPROVAL') {
+    return res.status(403).json({
+      error: 'Your account is pending Administrator approval. Verification email was sent to nischalvkotian1@gmail.com.'
+    });
+  }
+
+  if (user.status === 'REJECTED') {
+    return res.status(403).json({
+      error: 'Your staff registration request was declined by the Administrator.'
+    });
+  }
+
+  const sessionToken = crypto.randomBytes(32).toString('hex');
+  activeSessions.set(sessionToken, {
+    userId: user.id,
+    role: user.role,
+    createdAt: Date.now()
+  });
+
+  res.json({
+    token: sessionToken,
+    user: sanitizeStaffUser(user)
+  });
 });
 
-app.post('/api/stations/toggle', (req, res) => {
-  const { id, is_active } = req.body;
-  db.prepare('UPDATE stations SET is_active = ? WHERE id = ?').run(is_active ? 1 : 0, id);
-  broadcast('STATION_STATUS_CHANGED', { id, is_active });
+// Staff Registration (Strictly DOCTOR or NURSE only — Admin sign-ups blocked)
+app.post('/api/auth/register', (req, res) => {
+  const { name, role, specialty, email, phone, password } = req.body || {};
+
+  if (!name || !role || !email || !phone || !password) {
+    return res.status(400).json({ error: 'All fields (Name, Role, Email, Phone, Password) are required.' });
+  }
+
+  const normalizedRole = String(role).toUpperCase();
+  if (normalizedRole !== 'DOCTOR' && normalizedRole !== 'NURSE') {
+    return res.status(403).json({ error: 'Public registration is only permitted for Doctor and Nurse accounts.' });
+  }
+
+  if (String(password).length < 5) {
+    return res.status(400).json({ error: 'Password must be at least 5 characters long.' });
+  }
+
+  const cleanEmail = String(email).trim().toLowerCase();
+  const cleanPhone = String(phone).trim();
+  const cleanName = String(name).trim();
+  const cleanSpecialty = String(specialty || (normalizedRole === 'DOCTOR' ? 'General Medicine' : 'Triage & Flow Control')).trim();
+
+  const duplicate = db.prepare(`
+    SELECT id FROM staff_users WHERE lower(email) = ? OR phone = ?
+  `).get(cleanEmail, cleanPhone);
+
+  if (duplicate) {
+    return res.status(409).json({ error: 'An account with this email or phone number already exists.' });
+  }
+
+  const now = Date.now();
+  const doctorCount = (db.prepare(`SELECT COUNT(*) as c FROM staff_users WHERE role = 'DOCTOR'`).get() as { c: number }).c;
+  const nurseCount = (db.prepare(`SELECT COUNT(*) as c FROM staff_users WHERE role = 'NURSE'`).get() as { c: number }).c;
+  const roomLabel = normalizedRole === 'DOCTOR'
+    ? `Room ${doctorCount + 1}`
+    : `Triage Desk ${String.fromCharCode(65 + (nurseCount % 26))}`;
+
+  const result = db.prepare(`
+    INSERT INTO staff_users (name, role, specialty, email, phone, password_hash, status, availability, room_label, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', 'AVAILABLE', ?, ?)
+  `).run(cleanName, normalizedRole, cleanSpecialty, cleanEmail, cleanPhone, hashPassword(String(password)), roomLabel, now);
+
+  const staffId = Number(result.lastInsertRowid);
+
+  // Dispatch formatted simulated verification email to Sole Admin
+  const emailSubject = `[AegisField DQMS] Staff Approval Required: ${cleanName} (${normalizedRole})`;
+  const emailBody = `Hello Nischal,\n\nA new ${normalizedRole} registration requires your verification:\n- Name: ${cleanName}\n- Role: ${normalizedRole}\n- Specialty/Dept: ${cleanSpecialty}\n- Email: ${cleanEmail}\n- Phone: ${cleanPhone}\n\nPlease review and Approve/Reject inside the Admin Dashboard.`;
+
+  db.prepare(`
+    INSERT INTO email_notifications (to_email, subject, body, staff_user_id, created_at)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(ADMIN_EMAIL, emailSubject, emailBody, staffId, now);
+
+  console.log(`\n📧 [VERIFICATION EMAIL DISPATCHED] To: ${ADMIN_EMAIL} | Subject: ${emailSubject}`);
+
+  const createdUser = sanitizeStaffUser(db.prepare('SELECT * FROM staff_users WHERE id = ?').get(staffId));
+  broadcast('STAFF_UPDATED', { action: 'REGISTERED', staff: createdUser });
+
+  res.status(201).json({
+    user: createdUser,
+    admin_email: ADMIN_EMAIL,
+    message: `Verification email dispatched to Admin (${ADMIN_EMAIL})`
+  });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const token = getBearerToken(req);
+  if (token) {
+    activeSessions.delete(token);
+  }
   res.json({ success: true });
 });
 
-// Register New Patient
-app.post('/api/patients/register', (req, res) => {
-  const { name, age, gender, phone, department, priority, chief_complaint } = req.body;
+app.get('/api/auth/me', requireRole(), (req: AuthenticatedRequest, res) => {
+  res.json({ user: req.staffUser });
+});
 
-  if (!name || !age || !department) {
-    return res.status(400).json({ error: 'Name, age, and department are required' });
+// ======================== ADMIN ROUTES ========================
+
+app.get('/api/admin/staff', requireRole('ADMIN'), (_req, res) => {
+  const rows = db.prepare(`
+    SELECT id, name, role, specialty, email, phone, status, availability, room_label, created_at
+    FROM staff_users
+    WHERE role != 'ADMIN'
+    ORDER BY CASE status WHEN 'PENDING_APPROVAL' THEN 1 WHEN 'APPROVED' THEN 2 ELSE 3 END, created_at DESC
+  `).all();
+
+  const emails = db.prepare(`
+    SELECT * FROM email_notifications ORDER BY created_at DESC LIMIT 20
+  `).all();
+
+  res.json({
+    pending: rows.filter((r: any) => r.status === 'PENDING_APPROVAL'),
+    approved: rows.filter((r: any) => r.status === 'APPROVED'),
+    rejected: rows.filter((r: any) => r.status === 'REJECTED'),
+    emails
+  });
+});
+
+app.post('/api/admin/staff/:id/approve', requireRole('ADMIN'), (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (isNaN(id)) return res.status(400).json({ error: 'Invalid staff ID' });
+  const target = db.prepare(`SELECT * FROM staff_users WHERE id = ? AND role != 'ADMIN'`).get(id) as any;
+  if (!target) return res.status(404).json({ error: 'Staff member not found' });
+
+  db.prepare(`UPDATE staff_users SET status = 'APPROVED' WHERE id = ?`).run(id);
+  const updated = sanitizeStaffUser(db.prepare('SELECT * FROM staff_users WHERE id = ?').get(id));
+
+  broadcast('STAFF_UPDATED', { action: 'APPROVED', staff: updated });
+  broadcast('DOCTOR_OCCUPANCY_UPDATED');
+  res.json({ success: true, user: updated });
+});
+
+app.post('/api/admin/staff/:id/reject', requireRole('ADMIN'), (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (isNaN(id)) return res.status(400).json({ error: 'Invalid staff ID' });
+  const target = db.prepare(`SELECT * FROM staff_users WHERE id = ? AND role != 'ADMIN'`).get(id) as any;
+  if (!target) return res.status(404).json({ error: 'Staff member not found' });
+
+  db.prepare(`UPDATE staff_users SET status = 'REJECTED' WHERE id = ?`).run(id);
+  const updated = sanitizeStaffUser(db.prepare('SELECT * FROM staff_users WHERE id = ?').get(id));
+
+  broadcast('STAFF_UPDATED', { action: 'REJECTED', staff: updated });
+  broadcast('DOCTOR_OCCUPANCY_UPDATED');
+  res.json({ success: true, user: updated });
+});
+
+// ======================== NURSE ROUTES ========================
+
+app.get('/api/nurse/overview', requireRole('NURSE', 'ADMIN'), (_req, res) => {
+  const allRows = db.prepare(`
+    SELECT p.*,
+      v.bp_systolic, v.bp_diastolic, v.pulse, v.temperature, v.spo2, v.blood_sugar, v.weight, v.notes as vitals_notes
+    FROM patients p
+    LEFT JOIN vitals v ON v.patient_id = p.id
+    ORDER BY p.notified DESC, ${PRIORITY_ORDER_SQL} ASC, p.queued_at ASC
+  `).all() as any[];
+
+  const formatted = allRows.map(formatPatientRow);
+  const inPatients = formatted.filter(p => p.status === 'WAITING' || p.status === 'CALLED' || p.status === 'IN_SERVICE');
+  const outPatients = formatted
+    .filter(p => p.status === 'COMPLETED' || p.status === 'CANCELLED' || p.status === 'NO_SHOW')
+    .sort((a, b) => (b.completed_at || b.queued_at) - (a.completed_at || a.queued_at));
+
+  // Next waiting candidates (patients waiting in TRIAGE or CONSULTATION)
+  const waitingQueue = inPatients
+    .filter(p => p.status === 'WAITING' && (p.current_station === 'TRIAGE' || p.current_station === 'CONSULTATION'))
+    .sort((a, b) => {
+      const rank = (pr: string) => pr === 'URGENT' ? 1 : pr === 'ELDERLY' ? 2 : pr === 'PREGNANT' ? 3 : pr === 'PEDIATRIC' ? 4 : 5;
+      if (rank(a.priority) !== rank(b.priority)) return rank(a.priority) - rank(b.priority);
+      return a.queued_at - b.queued_at;
+    });
+
+  res.json({
+    in_patients: inPatients,
+    out_patients: outPatients,
+    waiting_queue: waitingQueue,
+    next_waiting_patient: waitingQueue.find(p => !p.notified) || waitingQueue[0] || null,
+    doctor_occupancy: getDoctorOccupancyList()
+  });
+});
+
+// Nurse clicks "Approve & Notify Next"
+app.post('/api/nurse/notify-next', requireRole('NURSE', 'ADMIN'), (req: AuthenticatedRequest, res) => {
+  const { patient_id } = req.body || {};
+  let patient: any = null;
+
+  if (patient_id) {
+    patient = db.prepare(`SELECT * FROM patients WHERE id = ? AND status = 'WAITING'`).get(patient_id);
+  } else {
+    patient = db.prepare(`
+      SELECT * FROM patients
+      WHERE status = 'WAITING' AND current_station IN ('TRIAGE', 'CONSULTATION')
+      ORDER BY notified ASC, ${PRIORITY_ORDER_SQL} ASC, queued_at ASC
+      LIMIT 1
+    `).get();
   }
 
-  const prefix = getPrefixForDepartment(department);
+  if (!patient) {
+    return res.status(404).json({ error: 'No waiting patient found to notify' });
+  }
 
-  // Generate next sequential token number for this prefix today
-  const lastPatient = db.prepare(`
-    SELECT token_number FROM patients 
-    WHERE token_number LIKE ? 
-    ORDER BY id DESC LIMIT 1
-  `).get(`${prefix}-%`) as { token_number: string } | undefined;
+  const now = Date.now();
+  const nurseName = req.staffUser?.name || 'Triage Nurse';
 
-  let nextSeq = 101;
-  if (lastPatient && lastPatient.token_number) {
-    const parts = lastPatient.token_number.split('-');
-    if (parts.length === 2 && !isNaN(parseInt(parts[1], 10))) {
-      nextSeq = parseInt(parts[1], 10) + 1;
+  // Move patient from TRIAGE -> CONSULTATION if still in TRIAGE, and mark notified = 1
+  const nextStation = patient.current_station === 'TRIAGE' ? 'CONSULTATION' : patient.current_station;
+
+  db.prepare(`
+    UPDATE patients
+    SET current_station = ?,
+        notified = 1,
+        notified_at = ?,
+        notified_by = ?
+    WHERE id = ?
+  `).run(nextStation, now, nurseName, patient.id);
+
+  logAudit(
+    patient.id,
+    patient.token_number,
+    'NURSE_APPROVED_NOTIFIED',
+    nextStation,
+    req.staffUser?.room_label || 'Nurse Station',
+    `Approved & notified by ${nurseName} for consultation`
+  );
+
+  const updated = formatPatientRow(db.prepare('SELECT * FROM patients WHERE id = ?').get(patient.id));
+
+  broadcast('TURN_NOTIFIED', {
+    patient: updated,
+    notified_by: nurseName,
+    message: 'Nurse approved your turn. Please proceed to the consultation room.'
+  });
+  broadcast('QUEUE_UPDATED', { patient: updated });
+
+  res.json({ success: true, patient: updated });
+});
+
+// Nurse records/updates vitals for a patient
+app.post('/api/nurse/vitals', requireRole('NURSE', 'DOCTOR', 'ADMIN'), (req: AuthenticatedRequest, res) => {
+  const { patient_id, vitals_data } = req.body || {};
+  if (!patient_id || !vitals_data) {
+    return res.status(400).json({ error: 'patient_id and vitals_data are required' });
+  }
+  const patient = db.prepare('SELECT * FROM patients WHERE id = ?').get(patient_id) as any;
+  if (!patient) return res.status(404).json({ error: 'Patient not found' });
+
+  const now = Date.now();
+  db.prepare(`
+    INSERT INTO vitals (
+      patient_id, bp_systolic, bp_diastolic, pulse, temperature, spo2, blood_sugar, weight, notes, recorded_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(patient_id) DO UPDATE SET
+      bp_systolic = excluded.bp_systolic,
+      bp_diastolic = excluded.bp_diastolic,
+      pulse = excluded.pulse,
+      temperature = excluded.temperature,
+      spo2 = excluded.spo2,
+      blood_sugar = excluded.blood_sugar,
+      weight = excluded.weight,
+      notes = excluded.notes,
+      recorded_at = excluded.recorded_at
+  `).run(
+    patient.id,
+    vitals_data.bp_systolic || null,
+    vitals_data.bp_diastolic || null,
+    vitals_data.pulse || null,
+    vitals_data.temperature || null,
+    vitals_data.spo2 || null,
+    vitals_data.blood_sugar || null,
+    vitals_data.weight || null,
+    vitals_data.notes || null,
+    now
+  );
+
+  logAudit(patient.id, patient.token_number, 'VITALS_RECORDED', patient.current_station, req.staffUser?.room_label || 'Triage Desk', `Vitals updated by ${req.staffUser?.name || 'Nurse'}`);
+  broadcast('QUEUE_UPDATED');
+  res.json({ success: true });
+});
+
+// ======================== DOCTOR ROUTES ========================
+
+app.get('/api/doctor/workspace', requireRole('DOCTOR', 'ADMIN'), (req: AuthenticatedRequest, res) => {
+  const doctor = req.staffUser;
+  const filterSpecialty = (req.query.specialty as string | undefined) || 'ALL';
+  const roomLabel = doctor.room_label || 'Room 1';
+
+  // Active patient assigned to this doctor
+  const activeRow = db.prepare(`
+    SELECT p.*,
+      v.bp_systolic, v.bp_diastolic, v.pulse, v.temperature, v.spo2, v.blood_sugar, v.weight, v.notes as vitals_notes
+    FROM patients p
+    LEFT JOIN vitals v ON v.patient_id = p.id
+    WHERE p.status IN ('CALLED', 'IN_SERVICE')
+      AND p.current_station = 'CONSULTATION'
+      AND (p.doctor_id = ? OR p.current_counter = ?)
+    ORDER BY p.called_at DESC
+    LIMIT 1
+  `).get(doctor.id, roomLabel);
+
+  // Waiting patients ready for consultation (prioritize nurse-notified patients first!)
+  let queueSql = `
+    SELECT p.*,
+      v.bp_systolic, v.bp_diastolic, v.pulse, v.temperature, v.spo2, v.blood_sugar, v.weight, v.notes as vitals_notes
+    FROM patients p
+    LEFT JOIN vitals v ON v.patient_id = p.id
+    WHERE p.status = 'WAITING' AND p.current_station IN ('CONSULTATION', 'TRIAGE')
+  `;
+  const params: any[] = [];
+  if (filterSpecialty && filterSpecialty !== 'ALL') {
+    queueSql += ` AND p.department = ?`;
+    params.push(filterSpecialty);
+  }
+  queueSql += ` ORDER BY p.notified DESC, CASE p.current_station WHEN 'CONSULTATION' THEN 1 ELSE 2 END, ${PRIORITY_ORDER_SQL} ASC, p.queued_at ASC`;
+
+  const waitingRows = db.prepare(queueSql).all(...params);
+  const completedToday = (db.prepare(`SELECT COUNT(*) as c FROM patients WHERE status = 'COMPLETED'`).get() as { c: number }).c;
+
+  // Refresh doctor availability from DB
+  const freshDoc = db.prepare('SELECT availability, room_label FROM staff_users WHERE id = ?').get(doctor.id) as any;
+  const activePatient = formatPatientRow(activeRow);
+
+  res.json({
+    doctor: {
+      ...doctor,
+      room_label: freshDoc?.room_label || roomLabel,
+      availability: activePatient ? 'WITH_PATIENT' : (freshDoc?.availability || 'AVAILABLE')
+    },
+    active_patient: activePatient,
+    waiting_queue: waitingRows.map(formatPatientRow),
+    completed_today: completedToday
+  });
+});
+
+app.post('/api/doctor/availability', requireRole('DOCTOR', 'ADMIN'), (req: AuthenticatedRequest, res) => {
+  const { availability } = req.body || {};
+  if (!['AVAILABLE', 'ON_BREAK'].includes(availability)) {
+    return res.status(400).json({ error: 'Availability must be AVAILABLE or ON_BREAK' });
+  }
+  db.prepare(`UPDATE staff_users SET availability = ? WHERE id = ?`).run(availability, req.staffUser.id);
+  broadcast('DOCTOR_OCCUPANCY_UPDATED');
+  res.json({ success: true, availability });
+});
+
+app.post('/api/doctor/call-next', requireRole('DOCTOR', 'ADMIN'), (req: AuthenticatedRequest, res) => {
+  const doctor = req.staffUser;
+  const { specific_patient_id, specialty } = req.body || {};
+  const roomLabel = doctor.room_label || 'Room 1';
+
+  // Ensure doctor doesn't already have an active patient
+  const existingActive = db.prepare(`
+    SELECT id, token_number FROM patients
+    WHERE status IN ('CALLED', 'IN_SERVICE') AND current_station = 'CONSULTATION' AND (doctor_id = ? OR current_counter = ?)
+    LIMIT 1
+  `).get(doctor.id, roomLabel) as any;
+
+  if (existingActive) {
+    return res.status(409).json({ error: `Finish or forward active token ${existingActive.token_number} before calling the next patient.` });
+  }
+
+  let patient: any = null;
+  if (specific_patient_id) {
+    patient = db.prepare(`
+      SELECT * FROM patients WHERE id = ? AND status IN ('WAITING', 'NO_SHOW')
+    `).get(specific_patient_id);
+  } else {
+    let sql = `
+      SELECT * FROM patients
+      WHERE status = 'WAITING' AND current_station IN ('CONSULTATION', 'TRIAGE')
+    `;
+    const params: any[] = [];
+    if (specialty && specialty !== 'ALL') {
+      sql += ` AND department = ?`;
+      params.push(specialty);
+    }
+    sql += ` ORDER BY notified DESC, CASE current_station WHEN 'CONSULTATION' THEN 1 ELSE 2 END, ${PRIORITY_ORDER_SQL} ASC, queued_at ASC LIMIT 1`;
+    patient = db.prepare(sql).get(...params);
+  }
+
+  if (!patient) {
+    return res.status(404).json({ error: 'No waiting patients available in the queue.' });
+  }
+
+  const now = Date.now();
+  const callTx = db.transaction(() => {
+    db.prepare(`
+      UPDATE patients
+      SET current_station = 'CONSULTATION',
+          current_counter = ?,
+          doctor_id = ?,
+          status = 'IN_SERVICE',
+          notified = 1,
+          notified_at = COALESCE(notified_at, ?),
+          called_at = COALESCE(called_at, ?),
+          service_started_at = ?
+      WHERE id = ?
+    `).run(roomLabel, doctor.id, now, now, now, patient.id);
+
+    db.prepare(`UPDATE staff_users SET availability = 'WITH_PATIENT' WHERE id = ?`).run(doctor.id);
+    logAudit(patient.id, patient.token_number, 'CONSULTATION_STARTED', 'CONSULTATION', roomLabel, `Called into consultation by ${doctor.name}`);
+  });
+
+  callTx();
+
+  const updated = formatPatientRow(db.prepare(`
+    SELECT p.*,
+      v.bp_systolic, v.bp_diastolic, v.pulse, v.temperature, v.spo2, v.blood_sugar, v.weight, v.notes as vitals_notes
+    FROM patients p
+    LEFT JOIN vitals v ON v.patient_id = p.id
+    WHERE p.id = ?
+  `).get(patient.id));
+
+  broadcast('PATIENT_CALLED', { patient: updated, counter_label: roomLabel, doctor_name: doctor.name });
+  broadcast('QUEUE_UPDATED', { patient: updated });
+  broadcast('DOCTOR_OCCUPANCY_UPDATED');
+
+  res.json(updated);
+});
+
+app.post('/api/doctor/disposition', requireRole('DOCTOR', 'ADMIN'), (req: AuthenticatedRequest, res) => {
+  const doctor = req.staffUser;
+  const {
+    patient_id,
+    action, // 'PHARMACY' | 'LAB' | 'DISCHARGED' | 'NO_SHOW'
+    clinical_notes,
+    diagnosis,
+    prescriptions,
+    lab_tests
+  } = req.body || {};
+
+  if (!patient_id || !['PHARMACY', 'LAB', 'DISCHARGED', 'NO_SHOW'].includes(action)) {
+    return res.status(400).json({ error: 'Valid patient_id and disposition action are required.' });
+  }
+
+  const patient = db.prepare('SELECT * FROM patients WHERE id = ?').get(patient_id) as any;
+  if (!patient) return res.status(404).json({ error: 'Patient not found' });
+
+  const now = Date.now();
+  const roomLabel = doctor.room_label || 'Room 1';
+
+  const tx = db.transaction(() => {
+    if (clinical_notes || diagnosis || (prescriptions && prescriptions.length > 0) || (lab_tests && lab_tests.length > 0)) {
+      db.prepare(`
+        INSERT INTO clinical_notes (
+          patient_id, station, notes, diagnosis, prescriptions, lab_tests, doctor_name, created_at
+        ) VALUES (?, 'CONSULTATION', ?, ?, ?, ?, ?, ?)
+      `).run(
+        patient.id,
+        clinical_notes || null,
+        diagnosis || null,
+        prescriptions ? JSON.stringify(prescriptions) : null,
+        lab_tests ? JSON.stringify(lab_tests) : null,
+        doctor.name,
+        now
+      );
+    }
+
+    if (action === 'DISCHARGED') {
+      db.prepare(`
+        UPDATE patients
+        SET current_station = 'DISCHARGED',
+            status = 'COMPLETED',
+            current_counter = NULL,
+            doctor_id = NULL,
+            completed_at = ?
+        WHERE id = ?
+      `).run(now, patient.id);
+      logAudit(patient.id, patient.token_number, 'DISCHARGED', 'CONSULTATION', roomLabel, `Discharged by ${doctor.name}`);
+    } else if (action === 'NO_SHOW') {
+      db.prepare(`
+        UPDATE patients
+        SET status = 'NO_SHOW',
+            current_counter = NULL,
+            doctor_id = NULL
+        WHERE id = ?
+      `).run(patient.id);
+      logAudit(patient.id, patient.token_number, 'NO_SHOW', 'CONSULTATION', roomLabel, `Marked no-show by ${doctor.name}`);
+    } else {
+      db.prepare(`
+        UPDATE patients
+        SET current_station = ?,
+            status = 'WAITING',
+            current_counter = NULL,
+            doctor_id = NULL,
+            notified = 0,
+            queued_at = ?
+        WHERE id = ?
+      `).run(action, now, patient.id);
+      logAudit(patient.id, patient.token_number, 'FORWARDED', 'CONSULTATION', roomLabel, `Sent to ${action} by ${doctor.name}`);
+    }
+
+    db.prepare(`UPDATE staff_users SET availability = 'AVAILABLE' WHERE id = ?`).run(doctor.id);
+  });
+
+  tx();
+
+  const updated = formatPatientRow(db.prepare('SELECT * FROM patients WHERE id = ?').get(patient.id));
+  broadcast('QUEUE_UPDATED', { patient: updated });
+  broadcast('DOCTOR_OCCUPANCY_UPDATED');
+
+  res.json({ success: true, patient: updated });
+});
+
+// ======================== PUBLIC PATIENT ROUTES ========================
+
+app.post('/api/patients/register', (req, res) => {
+  const { name, age, gender, phone, department, priority, chief_complaint } = req.body || {};
+
+  if (!name || !age || !department) {
+    return res.status(400).json({ error: 'Name, age, and specialty are required' });
+  }
+
+  const parsedAge = parseInt(String(age), 10);
+  if (isNaN(parsedAge) || parsedAge <= 0 || parsedAge > 125) {
+    return res.status(400).json({ error: 'Please provide a valid age between 1 and 125' });
+  }
+
+  const prefix = getPrefixForDepartment(String(department));
+  const existingTokens = db.prepare(`
+    SELECT token_number FROM patients WHERE token_number LIKE ?
+  `).all(`${prefix}-%`) as Array<{ token_number: string }>;
+
+  let maxSeq = 100;
+  for (const row of existingTokens) {
+    const parts = row.token_number.split('-');
+    if (parts.length === 2) {
+      const seq = parseInt(parts[1], 10);
+      if (!isNaN(seq) && seq > maxSeq) maxSeq = seq;
     }
   }
 
-  const token_number = `${prefix}-${nextSeq}`;
+  const token_number = `${prefix}-${maxSeq + 1}`;
   const now = Date.now();
 
-  // All patients initially route to TRIAGE (Vitals Station)
   const result = db.prepare(`
     INSERT INTO patients (
       token_number, name, age, gender, phone, department, priority, chief_complaint,
-      current_station, current_counter, status, created_at, queued_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'TRIAGE', NULL, 'WAITING', ?, ?)
+      current_station, current_counter, status, notified, created_at, queued_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'TRIAGE', NULL, 'WAITING', 0, ?, ?)
   `).run(
     token_number,
-    name.trim(),
-    parseInt(age, 10),
-    gender || 'O',
-    phone ? phone.trim() : null,
-    department,
-    priority || 'NORMAL',
-    chief_complaint ? chief_complaint.trim() : null,
+    String(name).trim(),
+    parsedAge,
+    ['M', 'F', 'O'].includes(gender) ? gender : 'O',
+    phone ? String(phone).trim() : null,
+    String(department),
+    ['NORMAL', 'URGENT', 'ELDERLY', 'PREGNANT', 'PEDIATRIC'].includes(priority) ? priority : 'NORMAL',
+    chief_complaint ? String(chief_complaint).trim() : null,
     now,
     now
   );
 
   const patientId = Number(result.lastInsertRowid);
-  logAudit(patientId, token_number, 'REGISTERED', 'REGISTRATION', 'Desk', `Registered for ${department}`);
+  logAudit(patientId, token_number, 'REGISTERED', 'REGISTRATION', 'Self / Desk', `Registered for ${department}`);
 
-  const patient = db.prepare('SELECT * FROM patients WHERE id = ?').get(patientId);
+  const patient = formatPatientRow(db.prepare('SELECT * FROM patients WHERE id = ?').get(patientId));
 
   broadcast('QUEUE_UPDATED', { patient, station: 'TRIAGE' });
   res.status(201).json(patient);
 });
 
-// Get Queue for Station or All
+// Returning Patient Login / Lookup by Token Number or Phone Number
+app.post('/api/patients/lookup', (req, res) => {
+  const { identifier } = req.body || {};
+  const q = String(identifier || '').trim();
+  if (!q) {
+    return res.status(400).json({ error: 'Enter your Token Number (e.g. GEN-101) or Phone Number.' });
+  }
+
+  const exactToken = db.prepare(`
+    SELECT * FROM patients WHERE upper(token_number) = upper(?) ORDER BY id DESC LIMIT 1
+  `).get(q);
+
+  if (exactToken) {
+    return res.json({ patient: formatPatientRow(exactToken) });
+  }
+
+  const byPhone = db.prepare(`
+    SELECT * FROM patients WHERE phone = ? ORDER BY created_at DESC LIMIT 1
+  `).get(q);
+
+  if (byPhone) {
+    return res.json({ patient: formatPatientRow(byPhone) });
+  }
+
+  return res.status(404).json({ error: 'No active token found matching that Token ID or Phone Number.' });
+});
+
+// Get Queue (public read for tracker position calculation)
 app.get('/api/queue', (req, res) => {
   const station = req.query.station as string | undefined;
   const dept = req.query.department as string | undefined;
@@ -353,350 +1101,20 @@ app.get('/api/queue', (req, res) => {
   }
 
   if (dept && dept !== 'All') {
-    query += ' AND (p.department = ? OR p.current_station IN ("TRIAGE", "LAB", "PHARMACY"))';
+    query += ` AND (p.department = ? OR p.current_station IN ('TRIAGE', 'LAB', 'PHARMACY'))`;
     params.push(dept);
   }
 
-  query += ` ORDER BY ${PRIORITY_ORDER_SQL} ASC, p.queued_at ASC`;
+  query += ` ORDER BY p.notified DESC, ${PRIORITY_ORDER_SQL} ASC, p.queued_at ASC`;
 
   const rows = db.prepare(query).all(...params) as any[];
-
-  // Structure records with vitals object
-  const formatted = rows.map(r => ({
-    ...r,
-    vitals: r.bp_systolic ? {
-      bp_systolic: r.bp_systolic,
-      bp_diastolic: r.bp_diastolic,
-      pulse: r.pulse,
-      temperature: r.temperature,
-      spo2: r.spo2,
-      blood_sugar: r.blood_sugar,
-      weight: r.weight,
-      notes: r.vitals_notes
-    } : null
-  }));
-
-  res.json(formatted);
-});
-
-// Call Next Patient for a Station
-app.post('/api/queue/call-next', (req, res) => {
-  const { station_id, station_type, counter_label, department, specific_patient_id } = req.body;
-
-  if (!station_type || !counter_label) {
-    return res.status(400).json({ error: 'station_type and counter_label are required' });
-  }
-
-  let patient: any = null;
-
-  if (specific_patient_id) {
-    patient = db.prepare(`
-      SELECT * FROM patients 
-      WHERE id = ? AND current_station = ? AND status IN ('WAITING', 'NO_SHOW')
-    `).get(specific_patient_id, station_type);
-  } else {
-    // Pick highest priority waiting patient
-    let sql = `
-      SELECT * FROM patients
-      WHERE current_station = ? AND status = 'WAITING'
-    `;
-    const params: any[] = [station_type];
-
-    if (department && department !== 'All' && station_type === 'CONSULTATION') {
-      sql += ' AND department = ?';
-      params.push(department);
-    }
-
-    sql += ` ORDER BY ${PRIORITY_ORDER_SQL} ASC, queued_at ASC LIMIT 1`;
-    patient = db.prepare(sql).get(...params);
-  }
-
-  if (!patient) {
-    return res.status(404).json({ error: 'No waiting patients found for this station' });
-  }
-
-  const now = Date.now();
-  db.prepare(`
-    UPDATE patients 
-    SET status = 'CALLED',
-        current_counter = ?,
-        called_at = ?
-    WHERE id = ?
-  `).run(counter_label, now, patient.id);
-
-  logAudit(patient.id, patient.token_number, 'CALLED', station_type, counter_label);
-
-  const updatedPatient = db.prepare('SELECT * FROM patients WHERE id = ?').get(patient.id);
-
-  // Broadcast PATIENT_CALLED to all screens (TVs will chime and announce)
-  broadcast('PATIENT_CALLED', {
-    patient: updatedPatient,
-    station_type,
-    counter_label,
-    department: patient.department,
-    called_at: now
-  });
-
-  broadcast('QUEUE_UPDATED');
-  res.json(updatedPatient);
-});
-
-// Repeat Call / Re-chime
-app.post('/api/queue/recall', (req, res) => {
-  const { patient_id, counter_label, station_type } = req.body;
-  const patient = db.prepare('SELECT * FROM patients WHERE id = ?').get(patient_id) as any;
-  if (!patient) return res.status(404).json({ error: 'Patient not found' });
-
-  const now = Date.now();
-  db.prepare(`
-    UPDATE patients 
-    SET status = 'CALLED',
-        current_counter = COALESCE(?, current_counter),
-        called_at = ?
-    WHERE id = ?
-  `).run(counter_label || patient.current_counter, now, patient.id);
-
-  logAudit(patient.id, patient.token_number, 'RECALLED', station_type || patient.current_station, counter_label || patient.current_counter);
-
-  const updated = db.prepare('SELECT * FROM patients WHERE id = ?').get(patient.id);
-  broadcast('PATIENT_CALLED', {
-    patient: updated,
-    station_type: station_type || patient.current_station,
-    counter_label: counter_label || patient.current_counter,
-    department: patient.department,
-    called_at: now
-  });
-  broadcast('QUEUE_UPDATED');
-  res.json(updated);
-});
-
-// Start Service
-app.post('/api/queue/start-service', (req, res) => {
-  const { patient_id, station_type, counter_label } = req.body;
-  const now = Date.now();
-
-  db.prepare(`
-    UPDATE patients 
-    SET status = 'IN_SERVICE',
-        service_started_at = COALESCE(service_started_at, ?),
-        current_counter = COALESCE(?, current_counter)
-    WHERE id = ?
-  `).run(now, counter_label, patient_id);
-
-  const patient = db.prepare('SELECT * FROM patients WHERE id = ?').get(patient_id) as any;
-  logAudit(patient.id, patient.token_number, 'STARTED_SERVICE', station_type, counter_label || patient.current_counter);
-
-  broadcast('QUEUE_UPDATED');
-  res.json(patient);
-});
-
-// Forward Patient to Next Station or Discharge
-app.post('/api/queue/forward', (req, res) => {
-  const {
-    patient_id,
-    current_station,
-    counter_label,
-    next_station, // 'CONSULTATION' | 'LAB' | 'PHARMACY' | 'DISCHARGED'
-    vitals_data,
-    clinical_notes,
-    diagnosis,
-    prescriptions,
-    lab_tests,
-    doctor_name
-  } = req.body;
-
-  const patient = db.prepare('SELECT * FROM patients WHERE id = ?').get(patient_id) as any;
-  if (!patient) return res.status(404).json({ error: 'Patient not found' });
-
-  const now = Date.now();
-
-  // Run in a transaction for data consistency
-  const forwardTx = db.transaction(() => {
-    // 1. Save Vitals if provided
-    if (vitals_data && Object.keys(vitals_data).length > 0) {
-      db.prepare(`
-        INSERT INTO vitals (
-          patient_id, bp_systolic, bp_diastolic, pulse, temperature, spo2, blood_sugar, weight, notes, recorded_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(patient_id) DO UPDATE SET
-          bp_systolic = excluded.bp_systolic,
-          bp_diastolic = excluded.bp_diastolic,
-          pulse = excluded.pulse,
-          temperature = excluded.temperature,
-          spo2 = excluded.spo2,
-          blood_sugar = excluded.blood_sugar,
-          weight = excluded.weight,
-          notes = excluded.notes,
-          recorded_at = excluded.recorded_at
-      `).run(
-        patient.id,
-        vitals_data.bp_systolic || null,
-        vitals_data.bp_diastolic || null,
-        vitals_data.pulse || null,
-        vitals_data.temperature || null,
-        vitals_data.spo2 || null,
-        vitals_data.blood_sugar || null,
-        vitals_data.weight || null,
-        vitals_data.notes || null,
-        now
-      );
-    }
-
-    // 2. Save Clinical Note if provided
-    if (clinical_notes || diagnosis || prescriptions || lab_tests) {
-      db.prepare(`
-        INSERT INTO clinical_notes (
-          patient_id, station, notes, diagnosis, prescriptions, lab_tests, doctor_name, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        patient.id,
-        current_station,
-        clinical_notes || null,
-        diagnosis || null,
-        prescriptions ? JSON.stringify(prescriptions) : null,
-        lab_tests ? JSON.stringify(lab_tests) : null,
-        doctor_name || null,
-        now
-      );
-    }
-
-    // 3. Update Patient Station & Status
-    if (next_station === 'DISCHARGED') {
-      db.prepare(`
-        UPDATE patients 
-        SET current_station = 'DISCHARGED',
-            status = 'COMPLETED',
-            current_counter = NULL,
-            completed_at = ?
-        WHERE id = ?
-      `).run(now, patient.id);
-
-      logAudit(patient.id, patient.token_number, 'DISCHARGED', current_station, counter_label || 'Desk', 'Camp treatment completed');
-    } else {
-      db.prepare(`
-        UPDATE patients 
-        SET current_station = ?,
-            status = 'WAITING',
-            current_counter = NULL,
-            queued_at = ?
-        WHERE id = ?
-      `).run(next_station, now, patient.id);
-
-      logAudit(patient.id, patient.token_number, 'FORWARDED', current_station, counter_label || 'Desk', `Forwarded to ${next_station}`);
-    }
-  });
-
-  forwardTx();
-
-  const updatedPatient = db.prepare('SELECT * FROM patients WHERE id = ?').get(patient.id);
-  broadcast('QUEUE_UPDATED');
-  res.json(updatedPatient);
-});
-
-// Mark No-Show
-app.post('/api/queue/no-show', (req, res) => {
-  const { patient_id, station_type, counter_label } = req.body;
-  const patient = db.prepare('SELECT * FROM patients WHERE id = ?').get(patient_id) as any;
-  if (!patient) return res.status(404).json({ error: 'Patient not found' });
-
-  db.prepare(`
-    UPDATE patients 
-    SET status = 'NO_SHOW',
-        current_counter = NULL
-    WHERE id = ?
-  `).run(patient.id);
-
-  logAudit(patient.id, patient.token_number, 'NO_SHOW', station_type, counter_label || 'Desk', 'Patient did not respond to call');
-
-  broadcast('QUEUE_UPDATED');
-  res.json({ success: true, patient_id });
-});
-
-// Cancel Patient Token
-app.post('/api/queue/cancel', (req, res) => {
-  const { patient_id, reason } = req.body;
-  const patient = db.prepare('SELECT * FROM patients WHERE id = ?').get(patient_id) as any;
-  if (!patient) return res.status(404).json({ error: 'Patient not found' });
-
-  db.prepare(`
-    UPDATE patients 
-    SET status = 'CANCELLED',
-        current_counter = NULL
-    WHERE id = ?
-  `).run(patient.id);
-
-  logAudit(patient.id, patient.token_number, 'CANCELLED', patient.current_station, 'Desk', reason || 'Patient left / cancelled');
-
-  broadcast('QUEUE_UPDATED');
-  res.json({ success: true });
-});
-
-// Public Display Board state
-app.get('/api/display', (req, res) => {
-  const nowServing = db.prepare(`
-    SELECT p.token_number, p.name as patient_name, p.department, p.priority, p.called_at,
-           p.current_counter as counter_label, p.current_station as station_type,
-           s.name as station_name
-    FROM patients p
-    LEFT JOIN stations s ON (s.station_type = p.current_station AND s.counter_label = p.current_counter)
-    WHERE p.status IN ('CALLED', 'IN_SERVICE') AND p.current_counter IS NOT NULL
-    ORDER BY p.called_at DESC
-    LIMIT 6
-  `).all() as any[];
-
-  // Upcoming in queue grouped by station
-  const upcomingRows = db.prepare(`
-    SELECT token_number, current_station, department, priority, queued_at
-    FROM patients
-    WHERE status = 'WAITING'
-    ORDER BY ${PRIORITY_ORDER_SQL} ASC, queued_at ASC
-  `).all() as any[];
-
-  const upcomingByStation: Record<string, any[]> = {
-    'TRIAGE': [],
-    'CONSULTATION': [],
-    'LAB': [],
-    'PHARMACY': []
-  };
-
-  for (const row of upcomingRows) {
-    if (upcomingByStation[row.current_station]) {
-      if (upcomingByStation[row.current_station].length < 8) {
-        upcomingByStation[row.current_station].push(row);
-      }
-    }
-  }
-
-  // Recent calls (last 5)
-  const recentCalls = db.prepare(`
-    SELECT token_number, counter as counter_label, timestamp as called_at
-    FROM audit_log
-    WHERE action IN ('CALLED', 'RECALLED')
-    ORDER BY timestamp DESC
-    LIMIT 5
-  `).all();
-
-  const meta = db.prepare('SELECT announcement, emergency_note FROM camp_meta WHERE id = 1').get() as any;
-  const activeCounters = db.prepare('SELECT COUNT(*) as count FROM stations WHERE is_active = 1').get() as { count: number };
-  const totalWaiting = db.prepare("SELECT COUNT(*) as count FROM patients WHERE status = 'WAITING'").get() as { count: number };
-
-  res.json({
-    now_serving: nowServing.map(s => ({
-      ...s,
-      station_name: s.station_name || `${s.station_type} - ${s.counter_label}`
-    })),
-    upcoming_by_station: upcomingByStation,
-    recent_calls: recentCalls,
-    announcement: meta ? meta.announcement : '',
-    emergency_note: meta ? meta.emergency_note : '',
-    active_counters_count: activeCounters.count,
-    total_waiting: totalWaiting.count
-  });
+  res.json(rows.map(formatPatientRow));
 });
 
 // Patient Detail & Journey Trail
 app.get('/api/patients/:id', (req, res) => {
   const patientId = parseInt(req.params.id, 10);
+  if (isNaN(patientId)) return res.status(400).json({ error: 'Invalid patient ID' });
   const patient = db.prepare('SELECT * FROM patients WHERE id = ?').get(patientId) as any;
   if (!patient) return res.status(404).json({ error: 'Patient not found' });
 
@@ -704,7 +1122,6 @@ app.get('/api/patients/:id', (req, res) => {
   const records = db.prepare('SELECT * FROM clinical_notes WHERE patient_id = ? ORDER BY created_at ASC').all(patientId) as any[];
   const audit = db.prepare('SELECT * FROM audit_log WHERE patient_id = ? ORDER BY timestamp ASC').all(patientId);
 
-  // Parse JSON strings in records
   const formattedRecords = records.map(rec => ({
     ...rec,
     prescriptions: rec.prescriptions ? JSON.parse(rec.prescriptions) : [],
@@ -713,13 +1130,14 @@ app.get('/api/patients/:id', (req, res) => {
 
   res.json({
     ...patient,
+    notified: Boolean(patient.notified),
     vitals: vitals || null,
     records: formattedRecords,
     audit
   });
 });
 
-// Search Patients
+// Search Patients (for Tracker)
 app.get('/api/patients-search', (req, res) => {
   const q = (req.query.q as string || '').trim();
   if (!q) return res.json([]);
@@ -728,19 +1146,22 @@ app.get('/api/patients-search', (req, res) => {
     SELECT p.*, v.bp_systolic, v.bp_diastolic, v.pulse, v.temperature
     FROM patients p
     LEFT JOIN vitals v ON v.patient_id = p.id
-    WHERE p.token_number LIKE ? OR p.name LIKE ? OR p.phone LIKE ?
+    WHERE upper(p.token_number) LIKE upper(?) OR lower(p.name) LIKE lower(?) OR p.phone LIKE ?
     ORDER BY p.id DESC
     LIMIT 20
   `).all(`%${q}%`, `%${q}%`, `%${q}%`);
 
-  res.json(results);
+  res.json(results.map(formatPatientRow));
 });
 
-// Camp Supervisor Analytics & Metrics
-app.get('/api/analytics', (req, res) => {
+// ======================== ADMIN ANALYTICS, SEED, RESET & EXPORT ========================
+
+app.get('/api/analytics', requireRole('ADMIN'), (_req, res) => {
   const counts = db.prepare(`
     SELECT 
       COUNT(*) as total_registered,
+      SUM(CASE WHEN status IN ('WAITING', 'CALLED', 'IN_SERVICE') THEN 1 ELSE 0 END) as in_patients,
+      SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END) as out_patients,
       SUM(CASE WHEN status = 'WAITING' THEN 1 ELSE 0 END) as currently_waiting,
       SUM(CASE WHEN status IN ('CALLED', 'IN_SERVICE') THEN 1 ELSE 0 END) as in_service,
       SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END) as completed,
@@ -749,7 +1170,14 @@ app.get('/api/analytics', (req, res) => {
     FROM patients
   `).get() as any;
 
-  // Average wait time (ms) for patients who have been called or completed
+  const activeDoctors = (db.prepare(`
+    SELECT COUNT(*) as c FROM staff_users WHERE role = 'DOCTOR' AND status = 'APPROVED' AND availability != 'ON_BREAK'
+  `).get() as { c: number }).c;
+
+  const pendingApprovals = (db.prepare(`
+    SELECT COUNT(*) as c FROM staff_users WHERE status = 'PENDING_APPROVAL'
+  `).get() as { c: number }).c;
+
   const waitAvg = db.prepare(`
     SELECT AVG(called_at - queued_at) as avg_wait_ms
     FROM patients
@@ -758,7 +1186,6 @@ app.get('/api/analytics', (req, res) => {
 
   const avgWaitMin = waitAvg.avg_wait_ms ? Math.round(waitAvg.avg_wait_ms / 60000) : 8;
 
-  // Station level stats
   const stationStats = db.prepare(`
     SELECT 
       current_station as station,
@@ -768,7 +1195,6 @@ app.get('/api/analytics', (req, res) => {
     GROUP BY current_station
   `).all() as any[];
 
-  // Department distribution
   const deptStats = db.prepare(`
     SELECT 
       department,
@@ -780,7 +1206,6 @@ app.get('/api/analytics', (req, res) => {
     ORDER BY total DESC
   `).all() as any[];
 
-  // Hourly registrations
   const hourly = db.prepare(`
     SELECT 
       strftime('%H:00', datetime(created_at / 1000, 'unixepoch', 'localtime')) as hour,
@@ -793,11 +1218,15 @@ app.get('/api/analytics', (req, res) => {
 
   res.json({
     total_registered: counts.total_registered || 0,
+    in_patients: counts.in_patients || 0,
+    out_patients: counts.out_patients || 0,
     currently_waiting: counts.currently_waiting || 0,
     in_service: counts.in_service || 0,
     completed: counts.completed || 0,
     no_show: counts.no_show || 0,
     cancelled: counts.cancelled || 0,
+    active_doctors: activeDoctors,
+    pending_staff_approvals: pendingApprovals,
     avg_wait_time_minutes: avgWaitMin,
     avg_service_time_minutes: 12,
     station_stats: stationStats,
@@ -806,45 +1235,48 @@ app.get('/api/analytics', (req, res) => {
   });
 });
 
-// Seed Camp Sample Data
-app.post('/api/camp/seed', (req, res) => {
+app.post('/api/camp/seed', requireRole('ADMIN'), (_req, res) => {
   const seedTx = db.transaction(() => {
     const now = Date.now();
     const samplePatients = [
-      { name: 'Kavita Sharma', age: 68, gender: 'F', phone: '9876543210', dept: 'General Medicine', priority: 'ELDERLY', comp: 'Chronic joint pain, hypertension review', station: 'CONSULTATION', status: 'IN_SERVICE', counter: 'Room 1', offset: -45 },
-      { name: 'Aarav Patel', age: 4, gender: 'M', phone: '9845123456', dept: 'Pediatrics', priority: 'PEDIATRIC', comp: 'High fever for 2 days, persistent cough', station: 'CONSULTATION', status: 'WAITING', counter: null, offset: -35 },
-      { name: 'Ananya Deshmukh', age: 26, gender: 'F', phone: '9822334455', dept: 'Gynecology', priority: 'PREGNANT', comp: '2nd trimester routine antenatal checkup', station: 'TRIAGE', status: 'IN_SERVICE', counter: 'Desk A', offset: -25 },
-      { name: 'Rameshwar Lal', age: 72, gender: 'M', phone: '9811223344', dept: 'Ophthalmology', priority: 'ELDERLY', comp: 'Cataract assessment, blurred vision', station: 'CONSULTATION', status: 'WAITING', counter: null, offset: -20 },
-      { name: 'Vikramaditya Rao', age: 45, gender: 'M', phone: '9988776655', dept: 'General Medicine', priority: 'URGENT', comp: 'Severe chest tightness, sweating, dizziness', station: 'TRIAGE', status: 'CALLED', counter: 'Desk B', offset: -10 },
-      { name: 'Sunita Mehra', age: 34, gender: 'F', phone: '9765432109', dept: 'Dental', priority: 'NORMAL', comp: 'Severe molar toothache with swelling', station: 'TRIAGE', status: 'WAITING', counter: null, offset: -18 },
-      { name: 'Mohammed Farooq', age: 52, gender: 'M', phone: '9654321098', dept: 'General Medicine', priority: 'NORMAL', comp: 'Routine diabetes blood sugar monitoring', station: 'LAB', status: 'WAITING', counter: null, offset: -50 },
-      { name: 'Pooja Bhatt', age: 29, gender: 'F', phone: '9543210987', dept: 'General Medicine', priority: 'NORMAL', comp: 'Prescription refill for thyroid medication', station: 'PHARMACY', status: 'WAITING', counter: null, offset: -60 },
-      { name: 'Harish Chandra', age: 58, gender: 'M', phone: '9432109876', dept: 'General Medicine', priority: 'NORMAL', comp: 'General wellness check', station: 'DISCHARGED', status: 'COMPLETED', counter: null, offset: -90 }
+      { name: 'Kavita Sharma', age: 68, gender: 'F', phone: '9876543210', dept: 'General Medicine', priority: 'ELDERLY', comp: 'Chronic joint pain, hypertension review', station: 'CONSULTATION', status: 'WAITING', counter: null, notified: 1, offset: -45 },
+      { name: 'Aarav Patel', age: 4, gender: 'M', phone: '9845123456', dept: 'Pediatrics', priority: 'PEDIATRIC', comp: 'High fever for 2 days, persistent cough', station: 'CONSULTATION', status: 'WAITING', counter: null, notified: 0, offset: -35 },
+      { name: 'Ananya Deshmukh', age: 26, gender: 'F', phone: '9822334455', dept: 'Gynecology', priority: 'PREGNANT', comp: '2nd trimester routine antenatal checkup', station: 'TRIAGE', status: 'WAITING', counter: null, notified: 0, offset: -25 },
+      { name: 'Rameshwar Lal', age: 72, gender: 'M', phone: '9811223344', dept: 'Ophthalmology', priority: 'ELDERLY', comp: 'Cataract assessment, blurred vision', station: 'CONSULTATION', status: 'WAITING', counter: null, notified: 0, offset: -20 },
+      { name: 'Vikramaditya Rao', age: 45, gender: 'M', phone: '9988776655', dept: 'General Medicine', priority: 'URGENT', comp: 'Severe chest tightness, sweating, dizziness', station: 'TRIAGE', status: 'WAITING', counter: null, notified: 0, offset: -10 },
+      { name: 'Sunita Mehra', age: 34, gender: 'F', phone: '9765432109', dept: 'Dental', priority: 'NORMAL', comp: 'Severe molar toothache with swelling', station: 'TRIAGE', status: 'WAITING', counter: null, notified: 0, offset: -18 },
+      { name: 'Mohammed Farooq', age: 52, gender: 'M', phone: '9654321098', dept: 'General Medicine', priority: 'NORMAL', comp: 'Routine diabetes blood sugar monitoring', station: 'LAB', status: 'WAITING', counter: null, notified: 0, offset: -50 },
+      { name: 'Pooja Bhatt', age: 29, gender: 'F', phone: '9543210987', dept: 'General Medicine', priority: 'NORMAL', comp: 'Prescription refill for thyroid medication', station: 'PHARMACY', status: 'WAITING', counter: null, notified: 0, offset: -60 },
+      { name: 'Harish Chandra', age: 58, gender: 'M', phone: '9432109876', dept: 'General Medicine', priority: 'NORMAL', comp: 'General wellness check', station: 'DISCHARGED', status: 'COMPLETED', counter: null, notified: 1, offset: -90 }
     ];
 
-    for (let i = 0; i < samplePatients.length; i++) {
-      const sp = samplePatients[i];
+    for (const sp of samplePatients) {
       const prefix = getPrefixForDepartment(sp.dept);
-      const token = `${prefix}-${101 + i}`;
+      const existing = db.prepare(`SELECT token_number FROM patients WHERE token_number LIKE ?`).all(`${prefix}-%`) as Array<{ token_number: string }>;
+      let maxSeq = 100;
+      for (const row of existing) {
+        const seq = parseInt(row.token_number.split('-')[1], 10);
+        if (!isNaN(seq) && seq > maxSeq) maxSeq = seq;
+      }
+      const token = `${prefix}-${maxSeq + 1}`;
       const createdTime = now + (sp.offset * 60000);
       const queuedTime = createdTime + 60000;
-      const calledTime = (sp.status === 'CALLED' || sp.status === 'IN_SERVICE' || sp.status === 'COMPLETED') ? queuedTime + 300000 : null;
-      const startedTime = (sp.status === 'IN_SERVICE' || sp.status === 'COMPLETED') ? queuedTime + 360000 : null;
+      const calledTime = sp.status === 'COMPLETED' ? queuedTime + 300000 : null;
+      const startedTime = sp.status === 'COMPLETED' ? queuedTime + 360000 : null;
       const completedTime = sp.status === 'COMPLETED' ? queuedTime + 1200000 : null;
 
       const pRes = db.prepare(`
         INSERT INTO patients (
           token_number, name, age, gender, phone, department, priority, chief_complaint,
-          current_station, current_counter, status, created_at, queued_at, called_at, service_started_at, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          current_station, current_counter, status, notified, notified_at, created_at, queued_at, called_at, service_started_at, completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         token, sp.name, sp.age, sp.gender, sp.phone, sp.dept, sp.priority, sp.comp,
-        sp.station, sp.counter, sp.status, createdTime, queuedTime, calledTime, startedTime, completedTime
+        sp.station, sp.counter, sp.status, sp.notified, sp.notified ? now - 60000 : null,
+        createdTime, queuedTime, calledTime, startedTime, completedTime
       );
 
       const pId = Number(pRes.lastInsertRowid);
-
-      // Add vitals for some
       if (sp.age > 20) {
         db.prepare(`
           INSERT INTO vitals (patient_id, bp_systolic, bp_diastolic, pulse, temperature, spo2, blood_sugar, weight, notes, recorded_at)
@@ -854,16 +1286,15 @@ app.post('/api/camp/seed', (req, res) => {
           120 + Math.floor(Math.random() * 25),
           80 + Math.floor(Math.random() * 12),
           72 + Math.floor(Math.random() * 15),
-          98.4 + (Math.random() * 0.8),
+          Number((98.4 + Math.random() * 0.8).toFixed(1)),
           97 + Math.floor(Math.random() * 3),
           110 + Math.floor(Math.random() * 40),
           55 + Math.floor(Math.random() * 25),
-          'Vitals normal for camp protocol',
+          'Vitals recorded at triage intake',
           createdTime + 120000
         );
       }
 
-      // Add audit log
       db.prepare(`
         INSERT INTO audit_log (patient_id, token_number, action, station, counter, details, timestamp)
         VALUES (?, ?, 'REGISTERED', 'REGISTRATION', 'Desk', 'Camp admission', ?)
@@ -873,24 +1304,25 @@ app.post('/api/camp/seed', (req, res) => {
 
   seedTx();
   broadcast('QUEUE_UPDATED');
+  broadcast('DOCTOR_OCCUPANCY_UPDATED');
   res.json({ success: true, message: 'Sample camp cohort generated successfully' });
 });
 
-// Reset Camp Queue
-app.post('/api/camp/reset', (req, res) => {
+app.post('/api/camp/reset', requireRole('ADMIN'), (_req, res) => {
   const resetTx = db.transaction(() => {
     db.prepare('DELETE FROM audit_log').run();
     db.prepare('DELETE FROM clinical_notes').run();
     db.prepare('DELETE FROM vitals').run();
     db.prepare('DELETE FROM patients').run();
+    db.prepare(`UPDATE staff_users SET availability = 'AVAILABLE' WHERE role = 'DOCTOR'`).run();
   });
   resetTx();
   broadcast('QUEUE_UPDATED');
+  broadcast('DOCTOR_OCCUPANCY_UPDATED');
   res.json({ success: true, message: 'Queue reset for fresh camp day' });
 });
 
-// Export Database JSON
-app.get('/api/camp/export', (req, res) => {
+app.get('/api/camp/export', requireRole('ADMIN'), (_req, res) => {
   const meta = db.prepare('SELECT * FROM camp_meta WHERE id = 1').get();
   const patients = db.prepare('SELECT * FROM patients ORDER BY id ASC').all();
   const vitals = db.prepare('SELECT * FROM vitals').all();
@@ -910,6 +1342,38 @@ app.get('/api/camp/export', (req, res) => {
   });
 });
 
+app.get('/api/camp/export-csv', requireRole('ADMIN'), (_req, res) => {
+  const patients = db.prepare('SELECT * FROM patients ORDER BY id ASC').all() as any[];
+  const escapeCsv = (val: any) => {
+    let str = val === null || val === undefined ? '' : String(val);
+    if (/^[=+\-@\t\r]/.test(str)) {
+      str = `'${str}`;
+    }
+    return `"${str.replace(/"/g, '""')}"`;
+  };
+  const header = ['Token', 'Name', 'Age', 'Gender', 'Phone', 'Specialty', 'Priority', 'Station', 'Status', 'Notified', 'Registered At'];
+  const lines = [header.join(',')];
+  for (const p of patients) {
+    lines.push([
+      escapeCsv(p.token_number),
+      escapeCsv(p.name),
+      escapeCsv(p.age),
+      escapeCsv(p.gender),
+      escapeCsv(p.phone),
+      escapeCsv(p.department),
+      escapeCsv(p.priority),
+      escapeCsv(p.current_station),
+      escapeCsv(p.status),
+      escapeCsv(p.notified ? 'Yes' : 'No'),
+      escapeCsv(new Date(p.created_at).toISOString())
+    ].join(','));
+  }
+
+  res.setHeader('Content-Type', 'text/csv');
+  res.setHeader('Content-Disposition', `attachment; filename="camp_patients_${Date.now()}.csv"`);
+  res.send(lines.join('\n'));
+});
+
 // ======================== FRONTEND VITE MOUNTING ========================
 
 async function startServer() {
@@ -925,7 +1389,7 @@ async function startServer() {
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
-    app.get('*', (req, res) => {
+    app.get('*', (_req, res) => {
       res.sendFile(path.resolve(distPath, 'index.html'));
     });
   }

@@ -152,7 +152,7 @@ export const PrintableToken: React.FC<PrintableTokenProps> = ({
           <div className="border-t border-dashed border-slate-400 pt-2 text-[10px] text-slate-600 font-sans leading-normal">
             <p className="font-medium text-slate-800">Instructions:</p>
             <p>1. Proceed to Triage Desk for initial vitals check.</p>
-            <p>2. Watch public display TV for your token call.</p>
+            <p>2. Scan the QR code or use the mobile status link to track your turn.</p>
             <p>3. Keep this slip with you at every station.</p>
           </div>
         </div>
